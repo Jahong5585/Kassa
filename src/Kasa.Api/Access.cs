@@ -311,6 +311,7 @@ internal static class Access
             SET owner_verified_at = statement_timestamp(),
                 owner_role_expires_at = statement_timestamp() + interval '30 minutes'
             WHERE id = $1 AND org_id = $2 AND staff_id = $3 AND device_id = $4 AND revoked_at IS NULL
+              AND owner_role_expires_at > statement_timestamp()
             """, mobile.Item1, mobile.Item2, mobile.Item3, mobile.Item4);
         await tx.CommitAsync(ct);
     }

@@ -94,6 +94,23 @@ internal sealed class OperatorService(NpgsqlDataSource source, OperatorPasswordH
         await using var db = await source.OpenConnectionAsync(ct);
         await using var tx = await db.BeginTransactionAsync(ct);
         var host = await RequireOwner(db, tx, context, store, ct);
+        Guid? mobileSession = null;
+        var mobileOwnerConfirmed = false;
+        if (MobileAuthentication.IsMobile(context.User))
+        {
+            var mobile = MobileAuthentication.Read(context.User);
+            if (request.DeviceId != mobile.Device)
+                throw new PosError(403, "operator_device_mismatch");
+            await using var sessionLock = db.Sql(tx, """
+                SELECT COALESCE(owner_role_expires_at > clock_timestamp(), false) FROM mobile_sessions
+                WHERE id = $1 AND (org_id, staff_id, device_id) = ($2, $3, $4) AND revoked_at IS NULL
+                FOR UPDATE
+                """, mobile.Session, mobile.Organization, mobile.Staff, mobile.Device);
+            if (await sessionLock.ExecuteScalarAsync(ct) is not bool confirmed)
+                throw new PosError(401, "mobile_session_invalid");
+            mobileSession = mobile.Session;
+            mobileOwnerConfirmed = confirmed;
+        }
         var candidate = await ReadOperator(db, tx, host.Organization, store, request.OperatorId, includeCredential: true, ct);
         if (candidate is null || !candidate.Item.Active)
         {
@@ -107,6 +124,9 @@ internal sealed class OperatorService(NpgsqlDataSource source, OperatorPasswordH
         {
             if (candidate.Item.OperatorId != host.Owner || request.Password is not null)
                 throw new PosError(401, "operator_credentials_invalid");
+            if (mobileSession is not null && !mobileOwnerConfirmed)
+                throw new PosError(403, "owner_reauthentication_required");
+            Access.RequireOwnerReauthentication(context);
         }
         else
         {
@@ -141,6 +161,22 @@ internal sealed class OperatorService(NpgsqlDataSource source, OperatorPasswordH
                 DELETE FROM operator_login_rate_limits
                 WHERE (org_id, store_id, staff_id, device_id, ip_digest) = ($1, $2, $3, $4, $5)
                 """, host.Organization, store, candidate.Item.OperatorId, request.DeviceId, ipDigest);
+        }
+
+        if (mobileSession is { } session)
+        {
+            if (!candidate.Item.IsOwner)
+            {
+                await db.Run(tx, ct, """
+                    UPDATE mobile_sessions SET owner_verified_at = NULL, owner_role_expires_at = NULL
+                    WHERE id = $1
+                    """, session);
+            }
+            await db.Run(tx, ct, """
+                UPDATE operator_sessions SET revoked_at = now(), revoked_reason = 'mobile_operator_replaced'
+                WHERE (org_id, device_id, host_issuer, host_subject) = ($1, $2, $3, $4)
+                  AND revoked_at IS NULL
+                """, host.Organization, request.DeviceId, host.Issuer, host.Subject);
         }
 
         var token = WebEncoders.Base64UrlEncode(RandomNumberGenerator.GetBytes(32));
@@ -644,7 +680,6 @@ internal sealed class OperatorService(NpgsqlDataSource source, OperatorPasswordH
         if (MobileAuthentication.IsMobile(context.User))
         {
             var mobile = MobileAuthentication.Read(context.User);
-            Access.RequireOwnerReauthentication(context);
             command = db.Sql(tx, """
                 SELECT s.org_id, s.id, o.name, st.name, st.time_zone
                 FROM staff s JOIN staff_stores m ON (m.org_id, m.staff_id) = (s.org_id, s.id) AND m.active

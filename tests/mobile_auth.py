@@ -146,19 +146,72 @@ def main():
         assert credential["mobileEnabled"] is True and credential["staffId"] == employee_id
         employees.append((employee, credential))
 
+    # An employee created with a personal code needs no mobile credentials.
+    pin_employee = "00000000-0000-0000-0000-000000009105"
+    pin = "01234567"
+    call(f"/v1/stores/{STORE}/employees",
+         {"employeeId": pin_employee, "firstName": "Code", "lastName": "Only",
+          "roles": ["cashier", "receiver"], "password": pin, "reason": "personal code integration"},
+         headers={"Idempotency-Key": str(uuid.uuid4())}, **admin)
+
     register, _ = call(f"/v1/stores/{STORE}/registers",
                        {"registerId": REGISTER, "name": "Android integration register",
                         "cashierId": EMPLOYEE_A, "registerKey": secrets.token_hex(32)}, **admin)
     assigned, _ = call(f"/v1/stores/{STORE}/registers/{REGISTER}/cashiers",
                        {"expectedVersion": register["version"],
-                        "cashierIds": [EMPLOYEE_A, EMPLOYEE_B],
+                        "cashierIds": [EMPLOYEE_A, EMPLOYEE_B, pin_employee],
                         "reason": "Android device cashiers"}, method="PUT", **admin)
-    assert set(assigned["cashierIds"]) == {EMPLOYEE_A, EMPLOYEE_B}
+    assert set(assigned["cashierIds"]) == {EMPLOYEE_A, EMPLOYEE_B, pin_employee}
     binding, _ = call(f"/v1/stores/{STORE}/registers/{REGISTER}/device-bindings",
                       {"deviceName": "Android integration phone", "reason": "owner approved Android device"},
                       **admin)
     device_token = binding["registerDeviceToken"]
     assert binding["deviceId"] == DEVICE and binding["registerId"] == REGISTER
+
+    owner_id = owner_operator["operator"]["operatorId"]
+    sql("UPDATE mobile_sessions SET owner_verified_at=now()-interval '31 minutes', "
+        "owner_role_expires_at=now()-interval '1 minute' "
+        f"WHERE id='{owner['sessionId']}'::uuid")
+    directory = f"/v1/stores/{STORE}/operators"
+    operator_entry = f"/v1/stores/{STORE}/operator-sessions"
+    roster, _ = call(directory, bearer=owner_access)
+    assert pin_employee in {row["operatorId"] for row in roster["items"]}
+    call(directory)  # Existing Desktop OIDC host can still read the list.
+    call(f"/v1/stores/{FOREIGN_STORE}/operators", bearer=owner_access, expected=403)
+    current, _ = call("/v1/mobile-auth/current", bearer=owner_access)
+    assert current["ownerRoleExpiresAt"] is not None
+    assert sql("SELECT count(*) FROM mobile_sessions "
+               f"WHERE id='{owner['sessionId']}'::uuid AND owner_role_expires_at <= now()") == "1"
+
+    owner_request = {"operatorId": owner_id, "deviceId": DEVICE, "password": None}
+    blocked, _ = call(operator_entry, owner_request, bearer=owner_access, expected=403)
+    assert blocked["code"] == "owner_reauthentication_required"
+    employee_request = {"operatorId": pin_employee, "deviceId": DEVICE, "password": pin}
+    wrong_code, _ = call(operator_entry, {**employee_request, "password": "99999999"},
+                         bearer=owner_access, expected=401)
+    assert wrong_code["code"] == "operator_credentials_invalid"
+    call(operator_entry, {**employee_request, "deviceId": str(uuid.uuid4())},
+         bearer=owner_access, expected=403)
+    worker, _ = call(operator_entry, employee_request, bearer=owner_access)
+    assert worker["operator"]["operatorId"] == pin_employee
+    assert set(worker["operator"]["roles"]) == {"cashier", "receiver"}
+    assert worker["registerId"] == REGISTER
+    assert worker["operator"]["isOwner"] is False
+    worker_operator_token = worker["operatorSessionToken"]
+    registers, _ = call("/v1/operator-sessions/current/registers", bearer=owner_access,
+                        session=worker_operator_token, role="cashier")
+    assert any(row["registerId"] == REGISTER and row["boundToCurrentDevice"] for row in registers["items"])
+    call("/v1/operator-sessions/current", bearer=owner_access, session=owner_operator_token, expected=401)
+    call(f"/v1/stores/{STORE}/employees", bearer=owner_access, session=worker_operator_token,
+         role="admin", expected=403)
+    current, _ = call("/v1/mobile-auth/current", bearer=owner_access)
+    assert current["ownerRoleExpiresAt"] is None
+    call(directory, bearer=owner_access)
+    call("/v1/mobile-auth/owner/reauthenticate",
+         {"storeId": STORE, "login": OWNER_LOGIN, "password": OWNER_PASSWORD}, bearer=owner_access)
+    reopened, _ = call(operator_entry, owner_request, bearer=owner_access)
+    owner_operator_token = reopened["operatorSessionToken"]
+    call("/v1/operator-sessions/current", bearer=owner_access, session=worker_operator_token, expected=401)
 
     # Switching revokes the previous mobile/operator sessions but preserves the device binding.
     employee_a, _ = call("/v1/mobile-auth/switch",
