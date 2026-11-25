@@ -612,7 +612,7 @@ api.MapGet("/operator-sessions/current", async (OperatorService operators, HttpC
     .WithName("ReadCurrentOperatorSession");
 api.MapGet("/operator-sessions/current/registers", async (OperatorService operators, HttpContext context,
     CancellationToken ct) => TypedResults.Ok(await operators.ListCurrentRegisters(context, ct)))
-    .WithName("ListCurrentOperatorRegisters");
+    .WithName("ListCurrentOperatorRegisters").ProducesProblem(401).ProducesProblem(403).ProducesProblem(409);
 api.MapDelete("/operator-sessions/current", async (OperatorService operators, HttpContext context,
     CancellationToken ct) =>
 {
@@ -671,7 +671,8 @@ api.MapPost("/stores/{storeId:guid}/registers/{registerId:guid}/device-bindings"
         context.Response.Headers.CacheControl = "no-store";
         context.Response.Headers.Pragma = "no-cache";
         return TypedResults.Ok(await operators.BindRegisterDevice(context, storeId, registerId, request, ct));
-    }).WithName("CreateRegisterDeviceBinding");
+    }).WithName("CreateRegisterDeviceBinding")
+    .ProducesProblem(400).ProducesProblem(401).ProducesProblem(403).ProducesProblem(404).ProducesProblem(409);
 api.MapGet("/stores/{storeId:guid}/registers/{registerId:guid}/device-bindings",
     async (Guid storeId, Guid registerId, int? offset, int? limit, OperatorService operators,
         HttpContext context, CancellationToken ct) =>

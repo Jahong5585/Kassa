@@ -21,10 +21,13 @@ FOREIGN_STORE = "00000000-0000-0000-0000-000000000012"
 EMPLOYEE = "00000000-0000-0000-0000-000000009001"
 DEVICE = "00000000-0000-0000-0000-000000009002"
 OTHER_DEVICE = "00000000-0000-0000-0000-000000009004"
+THIRD_DEVICE = "00000000-0000-0000-0000-000000009005"
+FOURTH_DEVICE = "00000000-0000-0000-0000-000000009006"
 SECOND_EMPLOYEE = "00000000-0000-0000-0000-000000009003"
 REGISTER = "00000000-0000-0000-0000-000000000021"
 NEW_REGISTER = "00000000-0000-0000-0000-000000009021"
 OWNER_REGISTER = "00000000-0000-0000-0000-000000009022"
+FREE_REGISTER = "00000000-0000-0000-0000-000000009023"
 
 
 def token(subject="admin-owner"):
@@ -187,6 +190,40 @@ def main():
                                 session=owner_token, role="admin")
     assert set(assigned_register["cashierIds"]) == {EMPLOYEE, SECOND_EMPLOYEE}
 
+    free_register_key = secrets.token_hex(32)
+    free_register, _ = call(f"/v1/stores/{STORE}/registers",
+                            {"registerId": FREE_REGISTER, "name": "Desktop 0.8.57 free register",
+                             "cashierId": EMPLOYEE, "registerKey": free_register_key},
+                            session=owner_token, role="admin")
+    other_owner, _ = call(f"/v1/stores/{STORE}/operator-sessions",
+                          {"operatorId": owner_id, "password": None, "deviceId": OTHER_DEVICE})
+    third_owner, _ = call(f"/v1/stores/{STORE}/operator-sessions",
+                          {"operatorId": owner_id, "password": None, "deviceId": THIRD_DEVICE})
+    third_employee, _ = call(f"/v1/stores/{STORE}/operator-sessions",
+                             {"operatorId": EMPLOYEE, "password": PASSWORD, "deviceId": THIRD_DEVICE})
+    before_race, _ = call("/v1/operator-sessions/current/registers",
+                          session=third_employee["operatorSessionToken"], role="cashier")
+    busy = next(item for item in before_race["items"] if item["registerId"] == NEW_REGISTER)
+    free = next(item for item in before_race["items"] if item["registerId"] == FREE_REGISTER)
+    assert busy["available"] is False and busy["occupiedByOtherDevice"] is True
+    assert busy["hasOpenShift"] is False and busy["boundToCurrentDevice"] is False
+    assert free["available"] is True and free["occupiedByOtherDevice"] is False
+    free_binding, _ = call(f"/v1/stores/{STORE}/registers/{FREE_REGISTER}/device-bindings",
+                           {"deviceName": "Winning checkout", "reason": "0.8.57 stale selection test"},
+                           session=other_owner["operatorSessionToken"], role="admin")
+    occupied, _ = call(f"/v1/stores/{STORE}/registers/{FREE_REGISTER}/device-bindings",
+                       {"deviceName": "Stale checkout", "reason": "0.8.57 stale selection test"},
+                       expected=409, session=third_owner["operatorSessionToken"], role="admin")
+    assert occupied["code"] == "register_device_binding_occupied"
+    after_race, _ = call("/v1/operator-sessions/current/registers",
+                         session=third_employee["operatorSessionToken"], role="cashier")
+    refreshed = next(item for item in after_race["items"] if item["registerId"] == FREE_REGISTER)
+    assert refreshed["available"] is False and refreshed["occupiedByOtherDevice"] is True
+    assert refreshed["bindingId"] is None and free_binding["registerId"] == FREE_REGISTER
+    bindings_after_race, _ = call(f"/v1/stores/{STORE}/registers/{FREE_REGISTER}/device-bindings",
+                                  session=owner_token, role="admin")
+    assert len([item for item in bindings_after_race if item["revokedAt"] is None]) == 1
+
     owner_register_key = secrets.token_hex(32)
     call(f"/v1/stores/{STORE}/registers",
          {"registerId": OWNER_REGISTER, "name": "Unassigned cashier check",
@@ -210,6 +247,11 @@ def main():
                            headers={"X-Register-Id": NEW_REGISTER,
                                     "X-Register-Device-Token": device_token})
     assert opened_shift["shiftId"] == desktop_shift_id
+    while_open, _ = call("/v1/operator-sessions/current/registers",
+                         session=third_employee["operatorSessionToken"], role="cashier")
+    original_register = next(item for item in while_open["items"] if item["registerId"] == NEW_REGISTER)
+    assert original_register["hasOpenShift"] is True and original_register["available"] is False
+    assert original_register["occupiedByOtherDevice"] is True
 
     active_shift, _ = call("/v1/shifts/active", session=desktop_token, role="cashier",
                            headers={"X-Register-Id": NEW_REGISTER,
@@ -266,7 +308,7 @@ def main():
          headers={"X-Register-Id": NEW_REGISTER, "X-Register-Device-Token": device_token})
 
     other_device, _ = call(f"/v1/stores/{STORE}/operator-sessions",
-                           {"operatorId": SECOND_EMPLOYEE, "password": PASSWORD, "deviceId": OTHER_DEVICE})
+                           {"operatorId": SECOND_EMPLOYEE, "password": PASSWORD, "deviceId": FOURTH_DEVICE})
     wrong_device, _ = call("/v1/shifts/active", expected=403,
                            session=other_device["operatorSessionToken"], role="cashier",
                            headers={"X-Register-Id": NEW_REGISTER,

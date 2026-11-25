@@ -133,7 +133,10 @@ X-Active-Role: cashier
       "version": 4,
       "assigned": true,
       "boundToCurrentDevice": true,
-      "bindingId": "30000000-0000-0000-0000-000000000001"
+      "bindingId": "30000000-0000-0000-0000-000000000001",
+      "available": true,
+      "occupiedByOtherDevice": false,
+      "hasOpenShift": false
     }
   ]
 }
@@ -238,6 +241,7 @@ Content-Type: application/json
 | 409 | `register_disabled` | Касса отключена |
 | 409 | `operator_register_mismatch` | Сеанс уже связан с другой кассой |
 | 409 | `register_device_binding_shift_open` | Перед переносом устройства нужно закрыть смену |
+| 409 | `register_device_binding_occupied` | Выбранная касса уже занята другим устройством или на ней открыта смена; обновите список свободных касс |
 | 409 | `register_device_binding_version_conflict` | Привязка уже изменена или отозвана |
 
 ## Изменения клиентов

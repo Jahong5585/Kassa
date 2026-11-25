@@ -225,20 +225,44 @@ internal sealed class OperatorService(NpgsqlDataSource source, OperatorPasswordH
             return new([]);
         var (issuer, subject) = Access.ReadHost(context);
         await using var command = db.Sql(tx, """
-            SELECT r.id, r.name, r.active, r.version, b.id
+            SELECT r.id, r.name, r.active, r.version, own.id,
+                   other.id IS NOT NULL, open_shift.id IS NOT NULL
             FROM registers r
             JOIN cashier_registers a ON (a.org_id, a.store_id, a.register_id) = (r.org_id, r.store_id, r.id)
-            LEFT JOIN register_device_bindings b
-              ON (b.org_id, b.store_id, b.register_id, b.device_id) = (r.org_id, r.store_id, r.id, $4)
-             AND b.host_issuer = $5 AND b.host_subject = $6 AND b.revoked_at IS NULL
+            LEFT JOIN LATERAL (
+                SELECT b.id FROM register_device_bindings b
+                WHERE (b.org_id, b.store_id, b.register_id, b.device_id) =
+                      (r.org_id, r.store_id, r.id, $4)
+                  AND b.host_issuer = $5 AND b.host_subject = $6 AND b.revoked_at IS NULL
+                ORDER BY b.created_at DESC, b.id LIMIT 1
+            ) own ON true
+            LEFT JOIN LATERAL (
+                SELECT b.id FROM register_device_bindings b
+                WHERE (b.org_id, b.store_id, b.register_id) = (r.org_id, r.store_id, r.id)
+                  AND b.device_id <> $4 AND b.revoked_at IS NULL
+                ORDER BY b.created_at DESC, b.id LIMIT 1
+            ) other ON true
+            LEFT JOIN LATERAL (
+                SELECT sh.id FROM shifts sh
+                WHERE (sh.org_id, sh.store_id, sh.register_id) = (r.org_id, r.store_id, r.id)
+                  AND sh.closed_at IS NULL
+                ORDER BY sh.opened_at DESC, sh.id LIMIT 1
+            ) open_shift ON true
             WHERE (r.org_id, r.store_id, a.staff_id) = ($1, $2, $3) AND r.active
             ORDER BY lower(r.name), r.id
             """, session.Organization, session.Store, session.Staff, session.DeviceId, issuer, subject);
         await using var rows = await command.ExecuteReaderAsync(ct);
         var items = new List<OperatorRegisterItem>();
         while (await rows.ReadAsync(ct))
+        {
+            var boundToCurrentDevice = !rows.IsDBNull(4);
+            var occupiedByOtherDevice = !boundToCurrentDevice && rows.GetBoolean(5);
+            var hasOpenShift = rows.GetBoolean(6);
+            var available = boundToCurrentDevice || (!occupiedByOtherDevice && !hasOpenShift);
             items.Add(new(rows.GetGuid(0), rows.GetString(1), rows.GetBoolean(2), rows.GetInt32(3), true,
-                !rows.IsDBNull(4), rows.IsDBNull(4) ? null : rows.GetGuid(4)));
+                boundToCurrentDevice, rows.IsDBNull(4) ? null : rows.GetGuid(4), available,
+                occupiedByOtherDevice, hasOpenShift));
+        }
         return new(items);
     }
 
@@ -260,6 +284,30 @@ internal sealed class OperatorService(NpgsqlDataSource source, OperatorPasswordH
             var active = await target.ExecuteScalarAsync(ct);
             if (active is null) throw new PosError(404, "register_not_found");
             if (active is not true) throw new PosError(409, "register_disabled");
+        }
+
+        await using (var occupancy = db.Sql(tx, """
+            SELECT EXISTS (
+                       SELECT 1 FROM register_device_bindings b
+                       WHERE (b.org_id, b.store_id, b.register_id, b.device_id) = ($1, $2, $3, $4)
+                         AND b.revoked_at IS NULL),
+                   EXISTS (
+                       SELECT 1 FROM register_device_bindings b
+                       WHERE (b.org_id, b.store_id, b.register_id) = ($1, $2, $3)
+                         AND b.device_id <> $4 AND b.revoked_at IS NULL),
+                   EXISTS (
+                       SELECT 1 FROM shifts sh
+                       WHERE (sh.org_id, sh.store_id, sh.register_id) = ($1, $2, $3)
+                         AND sh.closed_at IS NULL)
+            """, owner.Organization, store, register, owner.DeviceId))
+        await using (var rows = await occupancy.ExecuteReaderAsync(ct))
+        {
+            await rows.ReadAsync(ct);
+            var alreadyBoundHere = rows.GetBoolean(0);
+            var boundToAnotherDevice = rows.GetBoolean(1);
+            var hasOpenShift = rows.GetBoolean(2);
+            if (!alreadyBoundHere && (boundToAnotherDevice || hasOpenShift))
+                throw new PosError(409, "register_device_binding_occupied");
         }
 
         Guid? previousBinding = null;

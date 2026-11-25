@@ -34,7 +34,8 @@ public sealed record RegisterDeviceBindingCreated(Guid BindingId, Guid StoreId, 
 public sealed record RegisterDeviceBindingItem(Guid BindingId, Guid StoreId, Guid RegisterId, Guid DeviceId,
     string DeviceName, int Version, DateTime CreatedAt, DateTime LastSeenAt, DateTime? RevokedAt);
 public sealed record OperatorRegisterItem(Guid RegisterId, string Name, bool Active, int Version,
-    bool Assigned, bool BoundToCurrentDevice, Guid? BindingId);
+    bool Assigned, bool BoundToCurrentDevice, Guid? BindingId, bool Available,
+    bool OccupiedByOtherDevice, bool HasOpenShift);
 public sealed record OperatorRegisterPage(IReadOnlyList<OperatorRegisterItem> Items);
 public sealed record RegisterNewDevice(Guid RegisterId, string Name, Guid CashierId, string RegisterKey);
 public sealed record RotateDeviceKey(int ExpectedVersion, string RegisterKey);
