@@ -243,6 +243,10 @@ if ! "$python_command" tests/mobile_auth.py; then
     cat "$logs" >&2
     exit 1
 fi
+if ! "$python_command" tests/supplier_trade_api.py; then
+    cat "$logs" >&2
+    exit 1
+fi
 if grep -Fq -- "$POS_TEST_OPERATOR_PASSWORD" "$logs"; then
     echo "Operator password leaked into application logs" >&2
     exit 1

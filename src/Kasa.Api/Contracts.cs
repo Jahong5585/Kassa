@@ -175,6 +175,8 @@ public sealed record ShiftSummary(Guid ShiftId, DateTime OpenedAt, DateTime? Clo
     public decimal? CashIn { get; init; }
     public decimal? CashOut { get; init; }
     public long OpenCartCount { get; init; }
+    public string? CashierName { get; init; }
+    public string? RegisterName { get; init; }
 }
 public sealed record CatalogLot(Guid LotId, DateOnly? ExpiryDate, decimal Quantity)
 {
@@ -234,6 +236,11 @@ public sealed record ReceiptCancellation(Guid CancelledBy, DateTime CancelledAt,
 public sealed record ReceivingDocument(Guid ReceiptId, string SupplierRef, string InvoiceNumber, DateOnly InvoiceDate,
     string Status, int Version, Guid CreatedBy, Guid? PostedBy, DateTime? PostedAt, string? ReviewNote, ReceiptItem[] Items, Guid? PurchaseOrderId)
 {
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? SupplierName { get; init; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public decimal? Total { get; init; }
+
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public ReceiptCancellation? Cancellation { get; init; }
 }

@@ -4,10 +4,43 @@ using Npgsql;
 
 namespace Kasa.Api;
 
+public sealed record CreatePlatformSupplierAccount(string OrganizationName, string Username, string Reason,
+    string? FirstName, string? LastName, string? Email);
+
 internal sealed class PlatformService(NpgsqlDataSource source, IConfiguration configuration, LocalTestDeveloperMode mode,
     TemporaryPlatformDeveloperAccess temporaryDeveloper, IdentityProvisioningService identities)
 {
     private sealed record Permission(string Issuer, string Subject, bool Write, bool Local);
+
+    internal async Task<object> CreateSupplierAccount(HttpContext context, CreatePlatformSupplierAccount request, CancellationToken ct)
+    {
+        var name = ValidateName(request.OrganizationName);
+        var reason = ValidateReason(request.Reason);
+        await using (var db = await source.OpenConnectionAsync(ct))
+        await using (var tx = await db.BeginTransactionAsync(ct))
+            await Require(db, tx, context, write: true, ct);
+        var account = await identities.Create(request.Username, request.FirstName, request.LastName, request.Email, ct);
+        try
+        {
+            await using var db = await source.OpenConnectionAsync(ct);
+            await using var tx = await db.BeginTransactionAsync(ct);
+            var permission = await Require(db, tx, context, write: true, ct);
+            var supplierId = Guid.NewGuid();
+            var issuer = configuration["Auth:Authority"]?.Trim() ?? permission.Issuer;
+            await db.Run(tx,ct,"INSERT INTO trade_suppliers (id,name,created_by_issuer,created_by_subject,creation_reason) VALUES ($1,$2,$3,$4,$5)",
+                supplierId,name,permission.Issuer,permission.Subject,reason);
+            await db.Run(tx,ct,"INSERT INTO trade_supplier_accounts (issuer,subject,supplier_id) VALUES ($1,$2,$3)",
+                issuer,account.Subject,supplierId);
+            await tx.CommitAsync(ct);
+            return new { supplierId, organizationName=name, role="supplier", account.Subject, account.Username, account.TemporaryPassword,
+                passwordTemporary=true, requiredActions=new[] { "UPDATE_PASSWORD" } };
+        }
+        catch
+        {
+            await identities.Delete(account.Subject,CancellationToken.None);
+            throw;
+        }
+    }
 
     internal async Task<PlatformIdentity> Identity(HttpContext context, CancellationToken ct)
     {

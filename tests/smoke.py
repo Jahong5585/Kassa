@@ -1577,7 +1577,7 @@ def check_sales_period():
     request(scope + period + f"&cashierId={fixture_id(35)}", staff=admin, expected=404)
     request(scope, staff=admin, expected=400)
     request(scope + f"?from={second}&to={first}", staff=admin, expected=400)
-    request(scope + f"?from={first}&to={first + datetime.timedelta(days=93)}", staff=admin, expected=400)
+    request(scope + f"?from={first}&to={first + datetime.timedelta(days=366)}", staff=admin, expected=400)
     request(scope + period + f"&registerId={fixture_id(0)}", staff=admin, expected=400)
 
     report = request(scope + period, staff=admin)
@@ -1637,7 +1637,7 @@ def check_profit_report():
     request(route + "/csv" + period, staff="admin-foreign", expected=404)
     request(route, staff=admin, expected=400)
     request(route + f"?from={second}&to={first}", staff=admin, expected=400)
-    request(route + f"?from={first}&to={first + datetime.timedelta(days=93)}", staff=admin, expected=400)
+    request(route + f"?from={first}&to={first + datetime.timedelta(days=366)}", staff=admin, expected=400)
 
     report = request(route + period, staff=admin)
     assert report["storeId"] == fixture_id(11) and report["timeZone"] == "Asia/Tashkent"

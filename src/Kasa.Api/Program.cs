@@ -90,6 +90,13 @@ builder.Services.AddHttpClient<ProcurementExplainer>(client =>
 })
     .ConfigurePrimaryHttpMessageHandler(() => new HttpClientHandler { AllowAutoRedirect = false })
     .RedactLoggedHeaders(_ => true);
+builder.Services.AddHttpClient<StoreAssistant>(client =>
+{
+    client.BaseAddress = procurementAiUri;
+    client.Timeout = TimeSpan.FromSeconds(12);
+    client.MaxResponseContentBufferSize = 32 * 1024;
+}).ConfigurePrimaryHttpMessageHandler(() => new HttpClientHandler { AllowAutoRedirect = false })
+    .RedactLoggedHeaders(_ => true);
 builder.Services.AddHostedService<ReplenishmentWorker>();
 builder.Services.AddHostedService<StockMovementExportWorker>();
 builder.Services.AddProblemDetails(options =>
@@ -694,6 +701,38 @@ api.MapGet("/shifts/active", async Task<Results<Ok<ShiftSummary>, NoContent>> (P
 api.MapGet("/reports/stores/{storeId:guid}/registers/{registerId:guid}/shifts/{id:guid}",
     async (Guid storeId, Guid registerId, Guid id, PosService pos, HttpContext context, CancellationToken ct) =>
         TypedResults.Ok(await pos.GetAdminShift(context, storeId, registerId, id, ct))).WithName("ReadAdminShift");
+api.MapGet("/reports/stores/{storeId:guid}/cashiers", async (Guid storeId, DateOnly from, DateOnly to,
+    Guid? registerId, Guid? cashierId, int? offset, int? after, PosService pos, HttpContext context, CancellationToken ct) =>
+    TypedResults.Ok(await pos.GetStoreCashierReport(context, storeId, from, to, registerId, cashierId, offset ?? after ?? 0, ct)))
+    .WithName("ReadStoreCashierReport");
+api.MapGet("/reports/stores/{storeId:guid}/shifts", async (Guid storeId, DateOnly from, DateOnly to,
+    Guid? registerId, Guid? cashierId, int? offset, int? after, string? status, string? difference,
+    PosService pos, HttpContext context, CancellationToken ct) =>
+    TypedResults.Ok(await pos.GetStoreShiftReport(context, storeId, from, to, registerId, cashierId, offset ?? after ?? 0, status, difference, ct)))
+    .WithName("ReadStoreShiftReport");
+api.MapGet("/stores/{storeId:guid}/registers/{registerId:guid}/shifts/{id:guid}/refunds",
+    async (Guid storeId, Guid registerId, Guid id, int? offset, PosService pos, HttpContext context, CancellationToken ct) =>
+    TypedResults.Ok(await pos.GetStoreShiftRefunds(context, storeId, registerId, id, offset ?? 0, ct)))
+    .WithName("ReadStoreShiftRefunds");
+api.MapPost("/stores/{storeId:guid}/assistant/questions", async (Guid storeId, AskStoreAssistant request,
+    PosService pos, StoreAssistant assistant, HttpContext context, CancellationToken ct) =>
+    TypedResults.Ok(await pos.AskAssistant(context, storeId, request, assistant, ct))).WithName("AskStoreAssistant");
+var stockLinks = api.MapGroup("/stores/{storeId:guid}/supplier-stock");
+stockLinks.MapPost("/invite", async (Guid storeId, PosService pos, HttpContext context, CancellationToken ct) =>
+    TypedResults.Ok(await pos.CreateSupplierStockCode(context, storeId, ct))).WithName("CreateSupplierStockCode");
+stockLinks.MapGet("/requests", async (Guid storeId, int? offset, PosService pos, HttpContext context, CancellationToken ct) =>
+    TypedResults.Ok(await pos.ListSupplierStockRequests(context, storeId, offset ?? 0, ct))).WithName("ListSupplierStockRequests");
+stockLinks.MapPost("/requests/{id:guid}", async (Guid storeId, Guid id, DecideSupplierStockLink request,
+    PosService pos, HttpContext context, CancellationToken ct) =>
+    TypedResults.Ok(await pos.UpdateSupplierStockLink(context, storeId, id, request, ct))).WithName("UpdateSupplierStockLink");
+stockLinks.MapGet("/links/{code}", async (Guid storeId, string code, PosService pos, HttpContext context, CancellationToken ct) =>
+    TypedResults.Ok(await pos.ReadSupplierStockLink(context, storeId, code, ct))).WithName("ReadSupplierStockLink");
+stockLinks.MapPost("/links/{code}", async (Guid storeId, string code, RequestSupplierStockLink request,
+    PosService pos, HttpContext context, CancellationToken ct) =>
+    TypedResults.Ok(await pos.CreateSupplierStockLink(context, storeId, code, request, ct))).WithName("CreateSupplierStockLink");
+stockLinks.MapGet("/links/{code}/stock", async (Guid storeId, string code, int? offset, PosService pos,
+    HttpContext context, CancellationToken ct) =>
+    TypedResults.Ok(await pos.ReadLinkedSupplierStock(context, storeId, code, offset ?? 0, ct))).WithName("ReadLinkedSupplierStock");
 var salesReport = api.MapGroup("/reports/stores/{storeId:guid}/sales");
 salesReport.MapGet("", async (Guid storeId, DateOnly from, DateOnly to, Guid? registerId, Guid? cashierId,
     PosService pos, HttpContext context, CancellationToken ct) =>
@@ -810,9 +849,13 @@ stockSnapshots.MapGet("", async (Guid storeId, DateOnly date, Guid? productId, i
     TypedResults.Ok(await pos.GetStockSnapshot(context, storeId, date, productId, offset ?? 0, ct)))
     .WithName("ReadStockSnapshot");
 api.MapGet("/reports/stores/{storeId:guid}/supplier-settlements", async (Guid storeId, string? supplierCode,
-    int? offset, PosService pos, HttpContext context, CancellationToken ct) =>
-    TypedResults.Ok(await pos.GetSupplierSettlementReport(context, storeId, supplierCode, offset ?? 0, ct)))
-    .WithName("ReadSupplierSettlementReport");
+    int? offset, DateOnly? from, DateOnly? to, PosService pos, HttpContext context, CancellationToken ct) =>
+{
+    if (from.HasValue != to.HasValue) throw new PosError(400, "invalid_supplier_report_period");
+    return TypedResults.Ok(from.HasValue
+        ? await pos.GetSupplierPeriodReport(context, storeId, supplierCode, offset ?? 0, from.Value, to!.Value, ct)
+        : await pos.GetSupplierSettlementReport(context, storeId, supplierCode, offset ?? 0, ct));
+}).WithName("ReadSupplierSettlementReport");
 api.MapGet("/reports/stores/{storeId:guid}/exceptions", async (Guid storeId, string? code, int? offset, int? limit,
     PosService pos, HttpContext context, CancellationToken ct) =>
     TypedResults.Ok(await pos.GetStoreExceptions(context, storeId, code, offset ?? 0, limit ?? 50, ct)))
@@ -879,6 +922,7 @@ api.MapPost("/expiry/cashier/shelf-tasks", async (CreateShelfTask request, PosSe
     CancellationToken ct) => TypedResults.Ok(await pos.MarkShelfRemoval(context, request, ct))).WithName("MarkShelfRemoval");
 
 var storeApi = api.MapGroup("/stores/{storeId:guid}");
+api.MapSupplierTrade(platformApi, storeApi);
 var storeFinance = storeApi.MapGroup("/finance/expenses");
 storeFinance.MapGet("", async (Guid storeId, DateOnly from, DateOnly to, string? category,
     bool? includeReversed, int? offset, PosService pos, HttpContext context, CancellationToken ct) =>
@@ -985,8 +1029,8 @@ storeApi.MapGet("/purchase-orders/{id:guid}", async (Guid storeId, Guid id, PosS
     TypedResults.Ok(await pos.GetPurchaseOrder(context, storeId, id, ct))).WithName("ReadPurchaseOrder");
 storeApi.MapPost("/receipts", async (Guid storeId, CreateReceipt request, PosService pos, HttpContext context,
     CancellationToken ct) => TypedResults.Ok(await pos.CreateReceipt(context, storeId, request, ct))).WithName("CreateReceipt");
-storeApi.MapGet("/receipts", async (Guid storeId, string? status, int? offset, PosService pos, HttpContext context,
-    CancellationToken ct) => TypedResults.Ok(await pos.ListReceipts(context, storeId, status, offset, ct))).WithName("ListReceipts");
+storeApi.MapGet("/receipts", async (Guid storeId, string? status, int? offset, string? q, PosService pos, HttpContext context,
+    CancellationToken ct) => TypedResults.Ok(await pos.ListReceipts(context, storeId, status, offset, ct, q))).WithName("ListReceipts");
 storeApi.MapGet("/receipts/{id:guid}", async (Guid storeId, Guid id, PosService pos, HttpContext context,
     CancellationToken ct) => TypedResults.Ok(await pos.GetReceipt(context, storeId, id, ct))).WithName("ReadReceipt");
 storeApi.MapPut("/receipts/{id:guid}", async (Guid storeId, Guid id, EditReceipt request, PosService pos,
@@ -1089,6 +1133,9 @@ procurement.MapGet("/returns/{id:guid}", async (Guid storeId, Guid id, PosServic
 procurement.MapGet("/suppliers/{code}/balance", async (Guid storeId, string code, PosService pos,
     HttpContext context, CancellationToken ct) =>
     TypedResults.Ok(await pos.ReadSupplierBalance(context, storeId, code, ct))).WithName("ReadSupplierBalance");
+procurement.MapPost("/suppliers/{code}/pay-invoice", async (Guid storeId, string code, RecordSupplierInvoicePayment request,
+    PosService pos, HttpContext context, CancellationToken ct) =>
+    TypedResults.Ok(await pos.RecordSupplierInvoicePayment(context, storeId, code, request, ct))).WithName("RecordSupplierInvoicePayment");
 procurement.MapGet("/suppliers/{code}/payments", async (Guid storeId, string code, int? offset, PosService pos,
     HttpContext context, CancellationToken ct) =>
     TypedResults.Ok(await pos.ListSupplierPayments(context, storeId, code, offset, ct))).WithName("ListSupplierPayments");
@@ -1290,6 +1337,7 @@ static bool IsOperatorProtectedRoute(HttpRequest request)
     var path = request.Path.Value ?? "";
     if (!path.StartsWith("/v1/", StringComparison.OrdinalIgnoreCase)) return false;
     if (path.StartsWith("/v1/platform/", StringComparison.OrdinalIgnoreCase) ||
+        path.StartsWith("/v1/supplier-trade/", StringComparison.OrdinalIgnoreCase) ||
         path.StartsWith("/v1/platform-support/", StringComparison.OrdinalIgnoreCase) ||
         path.StartsWith("/v1/support-sessions", StringComparison.OrdinalIgnoreCase) ||
         path.StartsWith("/v1/mobile-auth/", StringComparison.OrdinalIgnoreCase) ||

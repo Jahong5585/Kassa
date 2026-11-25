@@ -8,14 +8,22 @@ internal sealed partial class PosService
         RecordSupplierPayment request, CancellationToken ct)
     {
         code = SupplierCode(code);
+        await using var db = await source.OpenConnectionAsync(ct);
+        await using var tx = await db.BeginTransactionAsync(ct);
+        var scope = await Access.RequireStore(db, tx, context, configuration, store, true, ct);
+        var result = await SaveSupplierPayment(db, tx, context, scope, code, request, ct);
+        await tx.CommitAsync(ct);
+        return result;
+    }
+
+    private static async Task<SupplierPayment> SaveSupplierPayment(NpgsqlConnection db, NpgsqlTransaction tx,
+        HttpContext context, StoreScope scope, string code, RecordSupplierPayment request, CancellationToken ct)
+    {
         if (request.OperationId == Guid.Empty || !IsMoney(request.Amount) || request.Amount <= 0 ||
             !IsBusinessDate(request.PaymentDate) || !IsText(request.Reference, 300))
             throw new PosError(400, "invalid_supplier_payment");
         var reference = request.Reference.Trim();
-
-        await using var db = await source.OpenConnectionAsync(ct);
-        await using var tx = await db.BeginTransactionAsync(ct);
-        var scope = await Access.RequireStore(db, tx, context, configuration, store, true, ct);
+        var store = scope.Store;
         if (await ReadSupplier(db, tx, scope, code, ct) is null)
             throw new PosError(404, "supplier_not_found");
         await LockSupplierPayment(db, tx, scope, code, request.OperationId, ct);
@@ -40,7 +48,6 @@ internal sealed partial class PosService
             throw new PosError(409, "supplier_payment_duplicate_reference");
         await Audit(db, tx, context, scope.Organization, store, Guid.Empty, scope.Staff, "supplier.payment_recorded",
             request.OperationId, ct, code);
-        await tx.CommitAsync(ct);
         return new SupplierPayment(request.OperationId, request.Amount, request.PaymentDate, reference, scope.Staff, created);
     }
 

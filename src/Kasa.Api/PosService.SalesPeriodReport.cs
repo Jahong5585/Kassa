@@ -42,7 +42,7 @@ internal sealed partial class PosService
     }
 
     private static bool IsValidReportPeriod(DateOnly from, DateOnly to) =>
-        IsBusinessDate(from) && IsBusinessDate(to) && to >= from && to.DayNumber - from.DayNumber < 93;
+        IsBusinessDate(from) && IsBusinessDate(to) && to >= from && to.DayNumber - from.DayNumber < 366;
 
     private static async Task<SalesPeriodReport> ReadSalesPeriod(NpgsqlConnection db, NpgsqlTransaction tx,
         StoreScope scope, DateOnly from, DateOnly to, Guid? register, Guid? cashier, CancellationToken ct)

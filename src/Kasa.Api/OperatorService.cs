@@ -183,8 +183,8 @@ internal sealed class OperatorService(NpgsqlDataSource source, OperatorPasswordH
         var digest = SHA256.HashData(Encoding.UTF8.GetBytes(token));
         var sessionId = Guid.NewGuid();
         var now = DateTime.UtcNow;
-        var idle = now.AddMinutes(candidate.Item.Roles.Contains("admin", StringComparer.Ordinal) ? 15 : 30);
         var absolute = now.AddHours(12);
+        var idle = absolute;
         Guid? registerId = null;
         if (candidate.Item.Roles.Contains("cashier", StringComparer.Ordinal))
         {

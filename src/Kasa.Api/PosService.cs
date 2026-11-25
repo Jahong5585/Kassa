@@ -183,8 +183,11 @@ internal sealed partial class PosService(NpgsqlDataSource source, IConfiguration
         await using var command = db.Sql(tx, $"""
             SELECT s.opened_at, s.closed_at, s.opening_cash, s.counted_cash,
                    paid.cash, paid.cashless, paid.count, returned.cash, returned.cashless, returned.count,
-                   movements.incoming, movements.outgoing, pending.count, {ShiftExpectedCashSql}, s.id
+                   movements.incoming, movements.outgoing, pending.count, {ShiftExpectedCashSql}, s.id,
+                   nullif(btrim(c.display_name), ''), r.name
             FROM shifts s
+            JOIN staff c ON (c.org_id,c.id)=(s.org_id,s.cashier_id)
+            JOIN registers r ON (r.org_id,r.store_id,r.id)=(s.org_id,s.store_id,s.register_id)
             {ShiftMoneyJoins}
             CROSS JOIN LATERAL (
                 SELECT count(*) AS count FROM parked_carts
@@ -214,7 +217,9 @@ internal sealed partial class PosService(NpgsqlDataSource source, IConfiguration
             RefundCount = rows.GetInt64(9),
             CashIn = showCash ? cashIn : null,
             CashOut = showCash ? cashOut : null,
-            OpenCartCount = rows.GetInt64(12)
+            OpenCartCount = rows.GetInt64(12),
+            CashierName = rows.IsDBNull(15) ? null : rows.GetString(15),
+            RegisterName = rows.GetString(16)
         };
     }
 

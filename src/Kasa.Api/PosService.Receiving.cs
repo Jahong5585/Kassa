@@ -123,24 +123,31 @@ internal sealed partial class PosService
     }
 
     public async Task<IReadOnlyList<ReceivingDocument>> ListReceipts(HttpContext context, Guid store, string? status,
-        int? offset, CancellationToken ct)
+        int? offset, CancellationToken ct, string? search = null)
     {
-        if (status is not (null or "draft" or "submitted" or "posted" or "cancelled") || offset is < 0 or > 10_000)
+        if (status is not (null or "draft" or "submitted" or "posted" or "cancelled") || offset is < 0 or > 10_000 || search is { Length: > 120 })
             throw new PosError(400, "invalid_receipt_filter");
         await using var db = await source.OpenConnectionAsync(ct);
         await using var tx = await db.BeginTransactionAsync(ct);
         var scope = await Access.RequireStore(db, tx, context, configuration, store, false, ct);
         await using var command = db.Sql(tx, """
-            SELECT id, supplier_ref, invoice_number, invoice_date, status, version, created_by, posted_by,
-                   posted_at, review_note, draft_body, purchase_order_id, cancelled_by, cancelled_at, cancellation_reason
-            FROM receiving_documents
-            WHERE (org_id, store_id) = ($1, $2) AND ($3 = '' OR status = $3)
-            ORDER BY invoice_date DESC, id LIMIT 25 OFFSET $4
-            """, scope.Organization, store, status ?? "", offset ?? 0);
+            SELECT r.id, r.supplier_ref, r.invoice_number, r.invoice_date, r.status, r.version, r.created_by, r.posted_by,
+                   r.posted_at, r.review_note, r.draft_body, r.purchase_order_id, r.cancelled_by, r.cancelled_at, r.cancellation_reason,
+                   s.name, CASE WHEN r.status='posted' THEN posted.amount ELSE c.total END
+            FROM receiving_documents r
+            LEFT JOIN suppliers s ON (s.org_id,s.store_id,s.code)=(r.org_id,r.store_id,upper(r.supplier_ref))
+            LEFT JOIN receipt_costs c ON $6 AND (c.org_id,c.store_id,c.receipt_id,c.receipt_version)=(r.org_id,r.store_id,r.id,r.version)
+            LEFT JOIN LATERAL (SELECT sum(total) AS amount FROM receiving_movement_costs
+              WHERE $6 AND (org_id,store_id,receipt_id)=(r.org_id,r.store_id,r.id)) posted ON r.status='posted'
+            WHERE (r.org_id, r.store_id) = ($1, $2) AND ($3 = '' OR r.status = $3)
+              AND ($5='' OR strpos(lower(r.invoice_number),lower($5))>0 OR strpos(lower(r.supplier_ref),lower($5))>0
+                   OR strpos(lower(coalesce(s.name,'')),lower($5))>0)
+            ORDER BY r.invoice_date DESC, r.id LIMIT 25 OFFSET $4
+            """, scope.Organization, store, status ?? "", offset ?? 0, search?.Trim() ?? "", scope.Role == "admin");
         await using var rows = await command.ExecuteReaderAsync(ct);
         List<ReceivingDocument> result = [];
         while (await rows.ReadAsync(ct))
-            result.Add(ReadReceiptRow(rows));
+            result.Add(ReadReceiptRow(rows) with { SupplierName = rows.IsDBNull(15) ? null : rows.GetString(15), Total = rows.DecimalOrNull(16) });
         return result;
     }
 

@@ -2,6 +2,9 @@ using Npgsql;
 
 namespace Kasa.Api;
 
+public sealed record RecordSupplierInvoicePayment(Guid OperationId, Guid ReceiptId, decimal Amount,
+    DateOnly PaymentDate, string Reference);
+
 internal sealed partial class PosService
 {
     public async Task<SupplierPaymentAllocation> AllocateSupplierPaymentToInvoices(HttpContext context, Guid store,
@@ -15,11 +18,19 @@ internal sealed partial class PosService
             request.Items.Select(item => item.ReceiptId).Distinct().Count() != request.Items.Length ||
             !IsMoney(request.Items.Sum(item => item.Amount)))
             throw new PosError(400, "invalid_supplier_payment_allocation");
-        var items = request.Items.OrderBy(item => item.ReceiptId).ToArray();
-
         await using var db = await source.OpenConnectionAsync(ct);
         await using var tx = await db.BeginTransactionAsync(ct);
         var scope = await Access.RequireStore(db, tx, context, configuration, store, true, ct);
+        var result = await AllocateSupplierPayment(db, tx, context, scope, code, request, ct);
+        await tx.CommitAsync(ct);
+        return result;
+    }
+
+    private static async Task<SupplierPaymentAllocation> AllocateSupplierPayment(NpgsqlConnection db, NpgsqlTransaction tx,
+        HttpContext context, StoreScope scope, string code, AllocateSupplierPayment request, CancellationToken ct)
+    {
+        var items = request.Items.OrderBy(item => item.ReceiptId).ToArray();
+        var store = scope.Store;
         await LockSupplierAllocation(db, tx, scope, code, request.OperationId, ct);
         var existing = await ReadSupplierPaymentAllocation(db, tx, scope, code, request.OperationId, ct);
         if (existing is not null)
@@ -60,8 +71,26 @@ internal sealed partial class PosService
         }
         await Audit(db, tx, context, scope.Organization, store, Guid.Empty, scope.Staff, "supplier.payment_allocated",
             request.OperationId, ct, code);
-        await tx.CommitAsync(ct);
         return new SupplierPaymentAllocation(request.OperationId, request.PaymentId, scope.Staff, allocatedAt, items);
+    }
+
+    public async Task<SupplierPaymentAllocation> RecordSupplierInvoicePayment(HttpContext context, Guid store,
+        string code, RecordSupplierInvoicePayment request, CancellationToken ct)
+    {
+        code = SupplierCode(code);
+        if (request.ReceiptId == Guid.Empty)
+            throw new PosError(400, "invalid_supplier_payment_allocation");
+        await using var db = await source.OpenConnectionAsync(ct);
+        await using var tx = await db.BeginTransactionAsync(ct);
+        var scope = await Access.RequireStore(db, tx, context, configuration, store, true, ct);
+        // Always take the allocation lock before the payment lock.
+        await LockSupplierAllocation(db, tx, scope, code, request.OperationId, ct);
+        await SaveSupplierPayment(db, tx, context, scope, code,
+            new(request.OperationId, request.Amount, request.PaymentDate, request.Reference), ct);
+        var allocation = await AllocateSupplierPayment(db, tx, context, scope, code,
+            new(request.OperationId, request.OperationId, [new(request.ReceiptId, request.Amount)]), ct);
+        await tx.CommitAsync(ct);
+        return allocation;
     }
 
     public async Task<SupplierPaymentAllocationReversal> ReversePaymentAllocation(HttpContext context, Guid store,

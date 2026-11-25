@@ -67,15 +67,18 @@ internal static class Access
             rows.GetFieldValue<string[]>(7), rows.GetBoolean(8), rows.GetDateTime(9), rows.GetDateTime(10),
             rows.GetDateTime(11));
         await rows.DisposeAsync();
+        var mobile = MobileAuthentication.IsMobile(context.User);
         var idleMinutes = identity.AssignedRoles.Contains("admin", StringComparer.Ordinal) || identity.Owner ? 15 : 30;
         await using var touch = db.Sql(tx, """
             UPDATE operator_sessions
             SET last_seen_at = statement_timestamp(),
-                idle_expires_at = LEAST(statement_timestamp() + make_interval(mins => $2), absolute_expires_at)
+                idle_expires_at = CASE WHEN $3 THEN
+                    LEAST(statement_timestamp() + make_interval(mins => $2), absolute_expires_at)
+                    ELSE absolute_expires_at END
             WHERE id = $1 AND revoked_at IS NULL
               AND idle_expires_at > statement_timestamp() AND absolute_expires_at > statement_timestamp()
             RETURNING idle_expires_at
-            """, identity.SessionId, idleMinutes);
+            """, identity.SessionId, idleMinutes, mobile);
         var idleExpiresAt = (DateTime)(await touch.ExecuteScalarAsync(ct)
             ?? throw new PosError(401, "operator_session_expired"));
         identity = identity with { IdleExpiresAt = idleExpiresAt };
