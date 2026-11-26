@@ -44,14 +44,33 @@ switch ($Action) {
     'pull' { & $ensureDocker; & docker @arguments pull }
     'backup' {
         & $ensureDocker
-        $backupDirectory = 'D:\KassaBackups'
-        New-Item -ItemType Directory -Force -Path $backupDirectory | Out-Null
-        $target = Join-Path $backupDirectory (Get-Date -Format 'yyyyMMdd-HHmmss')
-        New-Item -ItemType Directory -Path $target | Out-Null
-        & docker @arguments exec -T db pg_dump -U kasa_owner -d kasa --format=custom --file=/tmp/kasa.dump
-        & docker cp 'kasa-production-db-1:/tmp/kasa.dump' (Join-Path $target 'kasa.dump')
-        & docker @arguments exec -T db rm -f /tmp/kasa.dump
-        Write-Output "Backup created: $target\kasa.dump"
+        $runId = [guid]::NewGuid().ToString('N')
+        $remoteDump = "/tmp/kasa-$runId.dump"
+        $checksum = '0' * 64
+        try {
+            $backupDirectory = 'D:\KassaBackups'
+            New-Item -ItemType Directory -Force -Path $backupDirectory | Out-Null
+            $target = Join-Path $backupDirectory ((Get-Date -Format 'yyyyMMdd-HHmmss') + '-' + $runId)
+            New-Item -ItemType Directory -Path $target | Out-Null
+            & docker @arguments exec -T db pg_dump -U kasa_owner -d kasa --format=custom "--file=$remoteDump"
+            if ($LASTEXITCODE -ne 0) { throw 'Backup dump failed.' }
+            $localDump = Join-Path $target 'kasa.dump'
+            & docker cp "kasa-production-db-1:$remoteDump" $localDump
+            if ($LASTEXITCODE -ne 0) { throw 'Backup file copy failed.' }
+            $checksum = (Get-FileHash -LiteralPath $localDump -Algorithm SHA256).Hash.ToLowerInvariant()
+        } catch {
+            # Fixed code only: neither stderr nor connection strings enter platform audit.
+            $sql = "SELECT record_platform_backup('backup',false,'kasa','$checksum','backup_failed');"
+            & docker @arguments exec -T db psql -X -v ON_ERROR_STOP=1 -U kasa_owner -d kasa -c $sql *> $null
+            if ($LASTEXITCODE -ne 0) { Write-Warning 'Backup failure could not be recorded in the platform database.' }
+            throw 'Backup failed; check the backup job on the server.'
+        } finally {
+            & docker @arguments exec -T db rm -f $remoteDump *> $null
+        }
+        $sql = "SELECT record_platform_backup('backup',true,'kasa','$checksum',NULL);"
+        & docker @arguments exec -T db psql -X -v ON_ERROR_STOP=1 -U kasa_owner -d kasa -c $sql *> $null
+        if ($LASTEXITCODE -ne 0) { throw 'Backup file exists but the platform result could not be recorded. Apply migration 049 first.' }
+        Write-Output "Backup created: $localDump ($checksum)"
     }
 }
 if ($LASTEXITCODE -ne 0) { throw "Docker Compose action '$Action' failed with exit code $LASTEXITCODE." }

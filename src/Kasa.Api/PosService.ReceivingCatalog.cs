@@ -36,6 +36,12 @@ internal sealed partial class PosService
         await using var db = await source.OpenConnectionAsync(ct);
         await using var tx = await db.BeginTransactionAsync(ct);
         var scope = await Access.RequireStore(db, tx, context, configuration, store, false, ct);
+        await using(var shared=db.Sql(tx,"""
+            SELECT c.name,c.unit,c.requires_expiry FROM common_products c JOIN common_barcodes b ON b.product_id=c.id
+            WHERE b.code=$1 AND c.merged_into IS NULL
+            """,barcode))
+        await using(var common=await shared.ExecuteReaderAsync(ct))
+            if(await common.ReadAsync(ct))return new SharedReceivingProduct(barcode,common.GetString(0),common.GetString(1),common.GetBoolean(2),"","",null);
         // Public product attributes only. Never expose source store, IDs, prices, stock or suppliers.
         // Test organisations can consult real metadata; their own data stays within that organisation.
         await using var command = db.Sql(tx, """

@@ -32,7 +32,7 @@ internal sealed class OperatorService(NpgsqlDataSource source, OperatorPasswordH
                 FROM staff s
                 JOIN staff_stores ss ON (ss.org_id, ss.staff_id) = (s.org_id, s.id)
                 JOIN stores st ON (st.org_id, st.id) = (ss.org_id, ss.store_id)
-                JOIN organizations o ON o.id = st.org_id
+                JOIN organizations o ON o.id = st.org_id AND o.suspended_at IS NULL AND st.suspended_at IS NULL
                 WHERE (s.org_id, s.id) = ($1, $2) AND s.active AND ss.active
                 ORDER BY lower(o.name), o.id, lower(st.name), st.id
                 LIMIT 51 OFFSET $3
@@ -52,7 +52,7 @@ internal sealed class OperatorService(NpgsqlDataSource source, OperatorPasswordH
             FROM staff s
             JOIN staff_stores ss ON (ss.org_id, ss.staff_id) = (s.org_id, s.id)
             JOIN stores st ON (st.org_id, st.id) = (ss.org_id, ss.store_id)
-            JOIN organizations o ON o.id = st.org_id
+            JOIN organizations o ON o.id = st.org_id AND o.suspended_at IS NULL AND st.suspended_at IS NULL
             WHERE s.subject = $1 AND s.identity_kind = 'oidc' AND s.active AND ss.active
             ORDER BY lower(o.name), o.id, lower(st.name), st.id
             LIMIT 51 OFFSET $2
@@ -249,6 +249,7 @@ internal sealed class OperatorService(NpgsqlDataSource source, OperatorPasswordH
                 ORDER BY sh.opened_at DESC, sh.id LIMIT 1
             ) open_shift ON true
             WHERE (r.org_id, r.store_id, a.staff_id) = ($1, $2, $3) AND r.active
+              AND (own.id IS NOT NULL OR (other.id IS NULL AND open_shift.id IS NULL))
             ORDER BY lower(r.name), r.id
             """, session.Organization, session.Store, session.Staff, session.DeviceId, issuer, subject);
         await using var rows = await command.ExecuteReaderAsync(ct);
@@ -277,6 +278,21 @@ internal sealed class OperatorService(NpgsqlDataSource source, OperatorPasswordH
         await using var tx = await db.BeginTransactionAsync(ct);
         var owner = await RequireOwnerAdmin(db, tx, context, store, ct);
         await Access.LockRegister(db, tx, register, ct);
+        if (owner.RegisterId is Guid sessionRegister && sessionRegister != register)
+        {
+            await using var protectedRegister = db.Sql(tx, """
+                SELECT 1
+                WHERE EXISTS (
+                    SELECT 1 FROM shifts
+                    WHERE (org_id, store_id, register_id) = ($1, $2, $3) AND closed_at IS NULL)
+                   OR EXISTS (
+                    SELECT 1 FROM platform_device_health
+                    WHERE (org_id, store_id, register_id, device_id) = ($1, $2, $3, $4)
+                      AND pending_count > 0)
+                """, owner.Organization, owner.Store, sessionRegister, owner.DeviceId);
+            if (await protectedRegister.ExecuteScalarAsync(ct) is not null)
+                throw new PosError(409, "register_unreconciled_operations");
+        }
         await using (var target = db.Sql(tx, """
             SELECT active FROM registers WHERE (org_id, store_id, id) = ($1, $2, $3)
             """, owner.Organization, store, register))
@@ -284,6 +300,23 @@ internal sealed class OperatorService(NpgsqlDataSource source, OperatorPasswordH
             var active = await target.ExecuteScalarAsync(ct);
             if (active is null) throw new PosError(404, "register_not_found");
             if (active is not true) throw new PosError(409, "register_disabled");
+        }
+
+        var transferReservedForCurrentDevice = false;
+        await using (var transfer = db.Sql(tx, """
+            SELECT device_id FROM platform_register_transfers
+            WHERE (org_id, store_id, register_id) = ($1, $2, $3)
+              AND consumed_at IS NULL AND expires_at > statement_timestamp()
+            FOR UPDATE
+            """, owner.Organization, store, register))
+        {
+            var reserved = await transfer.ExecuteScalarAsync(ct);
+            if (reserved is Guid device)
+            {
+                if (device != owner.DeviceId)
+                    throw new PosError(409, "register_transfer_reserved");
+                transferReservedForCurrentDevice = true;
+            }
         }
 
         await using (var occupancy = db.Sql(tx, """
@@ -298,7 +331,12 @@ internal sealed class OperatorService(NpgsqlDataSource source, OperatorPasswordH
                    EXISTS (
                        SELECT 1 FROM shifts sh
                        WHERE (sh.org_id, sh.store_id, sh.register_id) = ($1, $2, $3)
-                         AND sh.closed_at IS NULL)
+                         AND sh.closed_at IS NULL),
+                   COALESCE((
+                       SELECT b.platform_revoked_by IS NOT NULL
+                       FROM register_device_bindings b
+                       WHERE (b.org_id, b.store_id, b.register_id) = ($1, $2, $3)
+                       ORDER BY b.created_at DESC, b.id DESC LIMIT 1), false)
             """, owner.Organization, store, register, owner.DeviceId))
         await using (var rows = await occupancy.ExecuteReaderAsync(ct))
         {
@@ -306,7 +344,9 @@ internal sealed class OperatorService(NpgsqlDataSource source, OperatorPasswordH
             var alreadyBoundHere = rows.GetBoolean(0);
             var boundToAnotherDevice = rows.GetBoolean(1);
             var hasOpenShift = rows.GetBoolean(2);
-            if (!alreadyBoundHere && (boundToAnotherDevice || hasOpenShift))
+            var platformApprovedReplacement = rows.GetBoolean(3);
+            if (!alreadyBoundHere && (boundToAnotherDevice ||
+                (hasOpenShift && !transferReservedForCurrentDevice && !platformApprovedReplacement)))
                 throw new PosError(409, "register_device_binding_occupied");
         }
 
@@ -334,6 +374,13 @@ internal sealed class OperatorService(NpgsqlDataSource source, OperatorPasswordH
                 """, owner.Organization, previousStore, oldRegister);
             if (await shift.ExecuteScalarAsync(ct) is not null)
                 throw new PosError(409, "register_device_binding_shift_open");
+            await using var queue = db.Sql(tx, """
+                SELECT 1 FROM platform_device_health
+                WHERE (org_id, store_id, register_id, device_id) = ($1, $2, $3, $4)
+                  AND pending_count > 0
+                """, owner.Organization, previousStore, oldRegister, owner.DeviceId);
+            if (await queue.ExecuteScalarAsync(ct) is not null)
+                throw new PosError(409, "register_unreconciled_operations");
         }
         if (previousBinding is { } oldBinding)
             await db.Run(tx, ct, """
@@ -353,6 +400,12 @@ internal sealed class OperatorService(NpgsqlDataSource source, OperatorPasswordH
             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $11)
             """, bindingId, owner.Organization, store, register, owner.DeviceId, deviceName, digest, issuer, subject,
             owner.Staff, now);
+        if (transferReservedForCurrentDevice)
+            await db.Run(tx, ct, """
+                UPDATE platform_register_transfers SET consumed_at = statement_timestamp()
+                WHERE (org_id, store_id, register_id, device_id) = ($1, $2, $3, $4)
+                  AND consumed_at IS NULL
+                """, owner.Organization, store, register, owner.DeviceId);
         await Audit(db, tx, context, "register.device_bound", owner.Organization, store, owner.Staff, null,
             "admin", owner.DeviceId, register, "succeeded", reason, ct);
         await tx.CommitAsync(ct);
@@ -733,7 +786,7 @@ internal sealed class OperatorService(NpgsqlDataSource source, OperatorPasswordH
                 FROM staff s JOIN staff_stores m ON (m.org_id, m.staff_id) = (s.org_id, s.id) AND m.active
                 JOIN staff_store_roles r ON (r.org_id, r.store_id, r.staff_id) = (m.org_id, m.store_id, m.staff_id)
                 JOIN stores st ON (st.org_id, st.id) = (m.org_id, m.store_id)
-                JOIN organizations o ON o.id = st.org_id
+                JOIN organizations o ON o.id = st.org_id AND o.suspended_at IS NULL AND st.suspended_at IS NULL
                 WHERE (s.org_id, s.id) = ($1, $2) AND s.active AND m.store_id = $3 AND r.role = 'owner'
                 """, mobile.Organization, mobile.Staff, store);
         }
@@ -744,7 +797,7 @@ internal sealed class OperatorService(NpgsqlDataSource source, OperatorPasswordH
             FROM staff s JOIN staff_stores m ON (m.org_id, m.staff_id) = (s.org_id, s.id) AND m.active
             JOIN staff_store_roles r ON (r.org_id, r.store_id, r.staff_id) = (m.org_id, m.store_id, m.staff_id)
             JOIN stores st ON (st.org_id, st.id) = (m.org_id, m.store_id)
-            JOIN organizations o ON o.id = st.org_id
+            JOIN organizations o ON o.id = st.org_id AND o.suspended_at IS NULL AND st.suspended_at IS NULL
             WHERE s.subject = $1 AND s.identity_kind = 'oidc' AND s.active AND m.store_id = $2 AND r.role = 'owner'
             """, subject, store);
         }

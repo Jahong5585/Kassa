@@ -233,7 +233,7 @@ internal sealed partial class PosService
             WITH permission AS (
                 SELECT l.buyer_org,l.buyer_store,s.time_zone FROM trade_links l
                 JOIN stores s ON (s.org_id,s.id)=(l.buyer_org,l.buyer_store)
-                WHERE l.id=$1 AND l.supplier_id=$2 AND l.status='approved' AND l.share_stock
+                WHERE l.id=$1 AND l.supplier_id=$2 AND l.status='approved' AND l.share_stock AND s.suspended_at IS NULL
             )
             SELECT data.id,data.name,data.unit,data.quantity FROM permission a LEFT JOIN LATERAL (
                 SELECT item.id,item.name,item.unit,coalesce(sum(lot.quantity),0) AS quantity

@@ -7,10 +7,10 @@ namespace Kasa.Api;
 public sealed record CreatePlatformSupplierAccount(string OrganizationName, string Username, string Reason,
     string? FirstName, string? LastName, string? Email);
 
-internal sealed class PlatformService(NpgsqlDataSource source, IConfiguration configuration, LocalTestDeveloperMode mode,
+internal sealed partial class PlatformService(NpgsqlDataSource source, IConfiguration configuration, LocalTestDeveloperMode mode,
     TemporaryPlatformDeveloperAccess temporaryDeveloper, IdentityProvisioningService identities)
 {
-    private sealed record Permission(string Issuer, string Subject, bool Write, bool Local);
+    internal sealed record Permission(string Issuer, string Subject, bool Write, bool Local);
 
     internal async Task<object> CreateSupplierAccount(HttpContext context, CreatePlatformSupplierAccount request, CancellationToken ct)
     {
@@ -31,6 +31,7 @@ internal sealed class PlatformService(NpgsqlDataSource source, IConfiguration co
                 supplierId,name,permission.Issuer,permission.Subject,reason);
             await db.Run(tx,ct,"INSERT INTO trade_supplier_accounts (issuer,subject,supplier_id) VALUES ($1,$2,$3)",
                 issuer,account.Subject,supplierId);
+            await PlatformOperations.Log(db,tx,context,"supplier.created",reason,ct);
             await tx.CommitAsync(ct);
             return new { supplierId, organizationName=name, role="supplier", account.Subject, account.Username, account.TemporaryPassword,
                 passwordTemporary=true, requiredActions=new[] { "UPDATE_PASSWORD" } };
@@ -46,7 +47,7 @@ internal sealed class PlatformService(NpgsqlDataSource source, IConfiguration co
     {
         await using var db = await source.OpenConnectionAsync(ct);
         await using var tx = await db.BeginTransactionAsync(ct);
-        var permission = await Require(db, tx, context, write: false, ct);
+        var permission = await Require(db, tx, context, write: false, ct, operations: true);
         return new(permission.Issuer, permission.Subject, true, permission.Write);
     }
 
@@ -60,7 +61,7 @@ internal sealed class PlatformService(NpgsqlDataSource source, IConfiguration co
             SELECT o.id, o.name, s.id, s.name, s.time_zone, s.platform_version, s.is_test,
               (SELECT st.subject FROM staff st
                JOIN staff_stores ss ON ss.org_id = st.org_id AND ss.staff_id = st.id AND ss.active
-               JOIN staff_roles sr ON sr.org_id = st.org_id AND sr.staff_id = st.id AND sr.role = 'owner'
+               JOIN staff_store_roles sr ON sr.org_id = st.org_id AND sr.staff_id = st.id AND sr.store_id = ss.store_id AND sr.role = 'owner'
                WHERE st.org_id = o.id AND ss.store_id = s.id AND st.active
                ORDER BY st.id LIMIT 1)
             FROM organizations o JOIN stores s ON s.org_id = o.id
@@ -165,7 +166,7 @@ internal sealed class PlatformService(NpgsqlDataSource source, IConfiguration co
         await using var owner = db.Sql(tx, """
             SELECT st.subject FROM staff st
             JOIN staff_stores ss ON ss.org_id = st.org_id AND ss.staff_id = st.id AND ss.active
-            JOIN staff_roles sr ON sr.org_id = st.org_id AND sr.staff_id = st.id AND sr.role = 'owner'
+            JOIN staff_store_roles sr ON sr.org_id = st.org_id AND sr.staff_id = st.id AND sr.store_id = ss.store_id AND sr.role = 'owner'
             WHERE st.org_id = $1 AND ss.store_id = $2 AND st.active ORDER BY st.id LIMIT 1
             """, organizationId, storeId);
         var ownerSubject = await owner.ExecuteScalarAsync(ct) as string;
@@ -174,7 +175,7 @@ internal sealed class PlatformService(NpgsqlDataSource source, IConfiguration co
     }
 
     internal async Task<PlatformOwnerAccount> CreateOwnerAccount(HttpContext context, Guid organizationId,
-        Guid storeId, CreatePlatformOwnerAccount request, CancellationToken ct)
+        Guid storeId, CreatePlatformOwnerAccount request, CancellationToken ct, bool includeProduction = false)
     {
         if (organizationId == Guid.Empty || storeId == Guid.Empty)
             throw new PosError(400, "invalid_platform_store_change");
@@ -186,7 +187,7 @@ internal sealed class PlatformService(NpgsqlDataSource source, IConfiguration co
         await using (var preflightTx = await preflightDb.BeginTransactionAsync(ct))
         {
             await Require(preflightDb, preflightTx, context, write: true, ct);
-            await VerifyOwnerTarget(preflightDb, preflightTx, organizationId, storeId, replaceSubject, ct);
+            await VerifyOwnerTarget(preflightDb, preflightTx, organizationId, storeId, replaceSubject, ct, includeProduction);
         }
 
         var provisioned = await identities.Create(request.Username, request.FirstName, request.LastName, request.Email, ct);
@@ -195,7 +196,7 @@ internal sealed class PlatformService(NpgsqlDataSource source, IConfiguration co
             await using var db = await source.OpenConnectionAsync(ct);
             await using var tx = await db.BeginTransactionAsync(ct);
             var permission = await Require(db, tx, context, write: true, ct);
-            var storeName = await VerifyOwnerTarget(db, tx, organizationId, storeId, replaceSubject, ct);
+            var storeName = await VerifyOwnerTarget(db, tx, organizationId, storeId, replaceSubject, ct, includeProduction);
             if (await Exists(db, tx, "SELECT 1 FROM staff WHERE org_id = $1 AND subject = $2",
                     organizationId, provisioned.Subject, ct))
                 throw new PosError(409, "owner_subject_conflict");
@@ -206,13 +207,18 @@ internal sealed class PlatformService(NpgsqlDataSource source, IConfiguration co
             else
             {
                 var updated = await db.Run(tx, ct, """
-                    UPDATE staff st SET subject = $1
-                    FROM staff_stores ss, staff_roles sr
-                    WHERE st.org_id = $2 AND st.subject = $3
-                      AND ss.org_id = st.org_id AND ss.staff_id = st.id AND ss.store_id = $4 AND ss.active
-                      AND sr.org_id = st.org_id AND sr.staff_id = st.id AND sr.role = 'owner'
-                    """, provisioned.Subject, organizationId, replaceSubject, storeId);
+                    UPDATE staff_stores ss SET active=false FROM staff st
+                    WHERE st.org_id=$1 AND st.subject=$2 AND ss.org_id=st.org_id
+                      AND ss.staff_id=st.id AND ss.store_id=$3 AND ss.active
+                    """, organizationId,replaceSubject,storeId);
                 if (updated != 1) throw new PosError(409, "platform_owner_changed");
+                await db.Run(tx,ct,"""
+                    UPDATE operator_sessions os SET revoked_at=statement_timestamp(),revoked_reason='owner_replaced'
+                    FROM staff st WHERE os.org_id=$1 AND os.store_id=$2
+                    AND st.org_id=os.org_id AND st.id=os.staff_id AND st.subject=$3
+                    AND os.revoked_at IS NULL
+                    """,organizationId,storeId,replaceSubject);
+                await EnsureOwner(db, tx, organizationId, storeId, provisioned.Subject, ct);
             }
             await Audit(db, tx, permission, "assign_owner", organizationId, storeId, storeName, reason,
                 null, null, ct);
@@ -310,8 +316,8 @@ internal sealed class PlatformService(NpgsqlDataSource source, IConfiguration co
         return new(organization, id, name, zone, true);
     }
 
-    private async Task<Permission> Require(NpgsqlConnection db, NpgsqlTransaction tx, HttpContext context,
-        bool write, CancellationToken ct)
+    internal async Task<Permission> Require(NpgsqlConnection db, NpgsqlTransaction tx, HttpContext context,
+        bool write, CancellationToken ct, bool operations = false)
     {
         var issuer = context.User.FindFirst(JwtRegisteredClaimNames.Iss)?.Value ??
                      context.User.FindFirst("iss")?.Value ?? "";
@@ -340,7 +346,14 @@ internal sealed class PlatformService(NpgsqlDataSource source, IConfiguration co
         await using var rows = await command.ExecuteReaderAsync(ct);
         if (!await rows.ReadAsync(ct) || !rows.GetBoolean(0) || (write && !rows.GetBoolean(1)))
             throw new PosError(403, "platform_access_denied");
-        return new(issuer, subject, rows.GetBoolean(1), local);
+        var canWrite = rows.GetBoolean(1);
+        await rows.DisposeAsync();
+        if (write || !operations)
+        {
+            await using var role = db.Sql(tx, "SELECT 1 FROM platform_team_roles WHERE issuer=$1 AND subject=$2 AND role='administrator'", issuer, subject);
+            if (await role.ExecuteScalarAsync(ct) is null) throw new PosError(403, "platform_role_denied");
+        }
+        return new(issuer, subject, canWrite, local);
     }
 
     private static string ValidateName(string? value)
@@ -413,21 +426,23 @@ internal sealed class PlatformService(NpgsqlDataSource source, IConfiguration co
             INSERT INTO staff_stores (org_id, staff_id, store_id, active) VALUES ($1, $2, $3, true)
             ON CONFLICT (org_id, staff_id, store_id) DO UPDATE SET active = true
             """, organizationId, staffId, storeId);
+        await db.Run(tx,ct,"INSERT INTO staff_store_roles(org_id,store_id,staff_id,role) VALUES($1,$2,$3,'owner') ON CONFLICT DO NOTHING",
+          organizationId,storeId,staffId);
     }
 
     private static async Task<string> VerifyOwnerTarget(NpgsqlConnection db, NpgsqlTransaction tx,
-        Guid organizationId, Guid storeId, string? replaceSubject, CancellationToken ct)
+        Guid organizationId, Guid storeId, string? replaceSubject, CancellationToken ct, bool includeProduction)
     {
         await using var store = db.Sql(tx, """
             SELECT s.name FROM stores s JOIN organizations o ON o.id = s.org_id
-            WHERE s.org_id = $1 AND s.id = $2 AND s.is_test AND o.is_test
-            """, organizationId, storeId);
+            WHERE s.org_id = $1 AND s.id = $2 AND ($3 OR s.is_test AND o.is_test) FOR UPDATE OF s
+            """, organizationId, storeId, includeProduction);
         var storeName = await store.ExecuteScalarAsync(ct) as string;
         if (storeName is null) throw new PosError(404, "test_store_not_found");
         await using var owner = db.Sql(tx, """
             SELECT st.subject FROM staff st
             JOIN staff_stores ss ON ss.org_id = st.org_id AND ss.staff_id = st.id AND ss.active
-            JOIN staff_roles sr ON sr.org_id = st.org_id AND sr.staff_id = st.id AND sr.role = 'owner'
+            JOIN staff_store_roles sr ON sr.org_id = st.org_id AND sr.staff_id = st.id AND sr.store_id = ss.store_id AND sr.role = 'owner'
             WHERE st.org_id = $1 AND ss.store_id = $2 AND st.active
             ORDER BY st.id LIMIT 2
             """, organizationId, storeId);

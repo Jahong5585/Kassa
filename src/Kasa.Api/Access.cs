@@ -47,7 +47,7 @@ internal static class Access
             JOIN stores st ON (st.org_id, st.id) = (os.org_id, os.store_id)
             JOIN staff_store_roles r ON (r.org_id, r.store_id, r.staff_id) = (os.org_id, os.store_id, os.staff_id)
             WHERE os.token_digest = $1 AND os.host_issuer = $2 AND os.host_subject = $3
-              AND os.revoked_at IS NULL AND os.idle_expires_at > now() AND os.absolute_expires_at > now()
+              AND st.suspended_at IS NULL AND NOT EXISTS (SELECT 1 FROM organizations x WHERE x.id=st.org_id AND x.suspended_at IS NOT NULL) AND os.revoked_at IS NULL AND os.idle_expires_at > now() AND os.absolute_expires_at > now()
             GROUP BY os.id, os.org_id, os.store_id, os.staff_id, os.device_id, os.register_id, st.time_zone,
                      os.created_at, os.idle_expires_at, os.absolute_expires_at
             """, digest, issuer, subject);
@@ -138,7 +138,7 @@ internal static class Access
         await using var command = db.Sql(tx, """
             SELECT r.store_id, s.time_zone, r.key_digest, r.active
             FROM registers r
-            JOIN stores s ON (s.org_id, s.id) = (r.org_id, r.store_id)
+            JOIN stores s ON (s.org_id, s.id) = (r.org_id, r.store_id) AND s.suspended_at IS NULL AND NOT EXISTS(SELECT 1 FROM organizations o WHERE o.id=s.org_id AND o.suspended_at IS NOT NULL)
             WHERE r.org_id = $1 AND r.id = $2
             """, principal.Organization, register);
         await using var rows = await command.ExecuteReaderAsync(ct);
@@ -194,6 +194,62 @@ internal static class Access
             await db.Run(tx, ct, "UPDATE operator_sessions SET register_id = $2 WHERE id = $1 AND register_id IS NULL",
                 session.SessionId, register);
         return scope;
+    }
+
+    public static async Task<RegisterScope> RequireRegisterHeartbeat(NpgsqlConnection db, NpgsqlTransaction tx,
+        HttpContext context, Guid deviceId, CancellationToken ct)
+    {
+        if (!Guid.TryParse(context.Request.Headers["X-Register-Id"].ToString(), out var register))
+            throw new PosError(403, "register_access_denied");
+        var token = context.Request.Headers["X-Register-Device-Token"].ToString();
+        if (token.Length is < 32 or > 200)
+            throw new PosError(403, "register_device_binding_invalid");
+
+        await LockRegister(db, tx, register, ct);
+        var session = await RequireOperatorSession(db, tx, context, ct);
+        if (session.DeviceId != deviceId)
+            throw new PosError(403, "device_mismatch");
+        if (session.RegisterId is { } sessionRegister && sessionRegister != register)
+            throw new PosError(409, "operator_register_mismatch");
+
+        await using var registerCommand = db.Sql(tx, """
+            SELECT r.store_id, s.time_zone, r.active
+            FROM registers r
+            JOIN stores s ON (s.org_id, s.id) = (r.org_id, r.store_id)
+              AND s.suspended_at IS NULL
+              AND NOT EXISTS (
+                  SELECT 1 FROM organizations o
+                  WHERE o.id = s.org_id AND o.suspended_at IS NOT NULL)
+            WHERE r.org_id = $1 AND r.id = $2
+            """, session.Organization, register);
+        await using var rows = await registerCommand.ExecuteReaderAsync(ct);
+        if (!await rows.ReadAsync(ct))
+            throw new PosError(403, "register_access_denied");
+        var store = rows.GetGuid(0);
+        var timeZone = rows.GetString(1);
+        var active = rows.GetBoolean(2);
+        await rows.DisposeAsync();
+        if (session.Store != store)
+            throw new PosError(409, "operator_store_mismatch");
+        if (!active)
+            throw new PosError(409, "register_disabled");
+
+        var digest = SHA256.HashData(Encoding.UTF8.GetBytes(token));
+        var (issuer, subject) = ReadHost(context);
+        await using var binding = db.Sql(tx, """
+            UPDATE register_device_bindings SET last_seen_at = statement_timestamp()
+            WHERE token_digest = $1
+              AND (org_id, store_id, register_id, device_id) = ($2, $3, $4, $5)
+              AND host_issuer = $6 AND host_subject = $7 AND revoked_at IS NULL
+            RETURNING id
+            """, digest, session.Organization, store, register, deviceId, issuer, subject);
+        if (await binding.ExecuteScalarAsync(ct) is null)
+            throw new PosError(403, "register_device_binding_invalid");
+
+        if (session.RegisterId is null)
+            await db.Run(tx, ct, "UPDATE operator_sessions SET register_id = $2 WHERE id = $1 AND register_id IS NULL",
+                session.SessionId, register);
+        return new(session.Organization, store, register, session.Staff, timeZone);
     }
 
     private static async Task<Principal> ReadPrincipal(NpgsqlConnection db, NpgsqlTransaction tx, HttpContext context,
@@ -253,7 +309,7 @@ internal static class Access
             FROM staff_stores a
             JOIN stores s ON (a.org_id, a.store_id) = (s.org_id, s.id)
             JOIN staff_store_roles r ON (r.org_id, r.store_id, r.staff_id) = (a.org_id, a.store_id, a.staff_id)
-            WHERE (a.org_id, a.staff_id, a.store_id) = ($1, $2, $3) AND a.active
+            WHERE (a.org_id, a.staff_id, a.store_id) = ($1, $2, $3) AND a.active AND s.suspended_at IS NULL AND NOT EXISTS (SELECT 1 FROM organizations x WHERE x.id=s.org_id AND x.suspended_at IS NOT NULL)
             GROUP BY s.time_zone
             """, principal.Organization, principal.Staff, store);
         await using var rows = await command.ExecuteReaderAsync(ct);

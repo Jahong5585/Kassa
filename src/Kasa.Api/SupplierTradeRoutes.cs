@@ -5,7 +5,7 @@ internal static class SupplierTradeRoutes
     internal static void MapSupplierTrade(this RouteGroupBuilder api, RouteGroupBuilder platform, RouteGroupBuilder store)
     {
         platform.MapPost("/supplier-accounts", async (CreatePlatformSupplierAccount body, PlatformService service, HttpContext context, CancellationToken ct) =>
-            TypedResults.Ok(await service.CreateSupplierAccount(context,body,ct))).RequireRateLimiting("platform-identity");
+            {context.Response.Headers.CacheControl="no-store";return TypedResults.Ok(await service.CreateSupplierAccount(context,body,ct));}).RequireRateLimiting("platform-identity");
 
         var supplier = api.MapGroup("/supplier-trade");
         supplier.MapGet("/me", async (PosService service, HttpContext context, CancellationToken ct) =>

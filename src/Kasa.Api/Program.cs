@@ -33,6 +33,17 @@ if (!development && string.IsNullOrWhiteSpace(adminAcr))
 var localTestMode = LocalTestDeveloperMode.Read(builder, audience!);
 var temporaryPlatformDeveloper = TemporaryPlatformDeveloperAccess.Read(configuration);
 var identityProvisioning = IdentityProvisioningOptions.Read(configuration, development);
+var platformReleaseDirectory = configuration["Platform:ReleaseDirectory"];
+if (!development && (string.IsNullOrWhiteSpace(platformReleaseDirectory) || !Path.IsPathFullyQualified(platformReleaseDirectory)))
+    throw new InvalidOperationException("Configure Platform:ReleaseDirectory as an absolute persistent private directory.");
+
+var corsOrigins = configuration.GetSection("Cors:AllowedOrigins").Get<string[]>() ?? [];
+foreach (var origin in corsOrigins)
+{
+    if (!Uri.TryCreate(origin, UriKind.Absolute, out var uri) || !string.IsNullOrEmpty(uri.UserInfo) ||
+        (uri.Scheme != "https" && !(development && uri.Scheme == "http" && uri.IsLoopback)))
+        throw new InvalidOperationException("Cors:AllowedOrigins must contain exact HTTPS origins; loopback HTTP is development-only.");
+}
 
 var connectionString = configuration.GetConnectionString("Pos")
     ?? throw new InvalidOperationException("Configure ConnectionStrings:Pos.");
@@ -69,6 +80,8 @@ builder.Services.AddSingleton(temporaryPlatformDeveloper);
 builder.Services.AddSingleton(identityProvisioning);
 builder.Services.AddScoped<LocalDeveloperLoginService>();
 builder.Services.AddScoped<PlatformService>();
+builder.Services.AddScoped<PlatformOperations>();
+builder.Services.AddHostedService<PlatformMonitoring>();
 builder.Services.AddHttpClient<IdentityProvisioningService>(client =>
 {
     client.BaseAddress = identityProvisioning.BaseUrl;
@@ -102,6 +115,16 @@ builder.Services.AddHostedService<StockMovementExportWorker>();
 builder.Services.AddProblemDetails(options =>
     options.CustomizeProblemDetails = context =>
         context.ProblemDetails.Extensions["traceId"] = context.HttpContext.TraceIdentifier);
+builder.Services.AddCors(options => options.AddPolicy("platform-panel", policy =>
+{
+    if (corsOrigins.Length == 0)
+        return;
+    policy.WithOrigins(corsOrigins)
+        .WithMethods("GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS")
+        .WithHeaders("Authorization", "Content-Type", "Idempotency-Key", "X-Operator-Session",
+            "X-Active-Role", "X-Register-Id", "X-Register-Key", "X-Register-Device-Token")
+        .WithExposedHeaders("X-Next-Offset", "Retry-After");
+}));
 builder.Services.ConfigureHttpJsonOptions(options =>
 {
     options.SerializerOptions.UnmappedMemberHandling = JsonUnmappedMemberHandling.Disallow;
@@ -222,6 +245,7 @@ builder.Services.AddOpenApi(options => options.AddDocumentTransformer((document,
                             path == "/v1/stores/{storeId}/operator-sessions" ||
                             mobile;
             var platform = path.StartsWith("/v1/platform/", StringComparison.Ordinal);
+            var heartbeat = path == "/v1/register/heartbeat";
             operation.Description = mobile
                 ? path == "/v1/mobile-auth/credentials"
                     ? "One-time mobile credential setup after confirmed OIDC owner authentication."
@@ -238,12 +262,20 @@ builder.Services.AddOpenApi(options => options.AddDocumentTransformer((document,
                 path != "/v1/me/roles" &&
                 !path.StartsWith("/v1/reports/", StringComparison.Ordinal) &&
                 !path.StartsWith("/v1/stores/", StringComparison.Ordinal);
-            if (registerOperation)
+            if (registerOperation && !heartbeat)
             {
                 security[new OpenApiSecuritySchemeReference("RegisterId", document)] = [];
                 security[new OpenApiSecuritySchemeReference("RegisterKey", document)] = [];
             }
-            if (registerOperation)
+            if (heartbeat)
+            {
+                security[new OpenApiSecuritySchemeReference("RegisterId", document)] = [];
+                security[new OpenApiSecuritySchemeReference("RegisterDeviceToken", document)] = [];
+                operation.Security = [security];
+                operation.Description = "Technical register heartbeat. Requires a valid operator session and " +
+                    "owner-approved device binding, but does not grant or require a cashier business role.";
+            }
+            else if (registerOperation)
             {
                 var deviceSecurity = new OpenApiSecurityRequirement();
                 foreach (var entry in security.Where(x => x.Key.Reference?.Id != "RegisterKey"))
@@ -257,7 +289,31 @@ builder.Services.AddOpenApi(options => options.AddDocumentTransformer((document,
             {
                 operation.Security = [security];
             }
-            if (!bootstrap && !platform && path != "/v1/me/roles")
+            if (operation.Responses?.TryGetValue("429", out var rateLimited) == true &&
+                rateLimited is OpenApiResponse rateLimitResponse)
+            {
+                rateLimitResponse.Headers ??= new Dictionary<string, IOpenApiHeader>();
+                rateLimitResponse.Headers["Retry-After"] = new OpenApiHeader
+                {
+                    Description = "Minimum number of seconds before a manual retry.",
+                    Schema = new OpenApiSchema { Type = JsonSchemaType.Integer, Format = "int32" }
+                };
+            }
+            if (platform && operation.Responses?.TryGetValue("409", out var conflict) == true &&
+                conflict is OpenApiResponse conflictResponse)
+                conflictResponse.Description = "State or optimistic-version conflict. Re-read the resource before retrying.";
+            if (platform && operation.Parameters?.Any(parameter => parameter.Name == "offset") == true &&
+                operation.Responses?.TryGetValue("200", out var successful) == true &&
+                successful is OpenApiResponse successResponse)
+            {
+                successResponse.Headers ??= new Dictionary<string, IOpenApiHeader>();
+                successResponse.Headers["X-Next-Offset"] = new OpenApiHeader
+                {
+                    Description = "Offset for the next page. Omitted when this is the final page.",
+                    Schema = new OpenApiSchema { Type = JsonSchemaType.Integer, Format = "int32" }
+                };
+            }
+            if (!bootstrap && !platform && !heartbeat && path != "/v1/me/roles")
             {
                 operation.Parameters ??= [];
                 operation.Parameters.Add(new OpenApiParameter
@@ -425,6 +481,7 @@ var app = builder.Build();
 app.UseExceptionHandler();
 app.UseStatusCodePages();
 app.UseForwardedHeaders();
+app.UseCors("platform-panel");
 if (!development)
 {
     app.Use(async (context, next) =>
@@ -516,7 +573,7 @@ if (localTestMode.Enabled)
         .RequireRateLimiting("local-developer-login")
         .ProducesProblem(401).ProducesProblem(403).ProducesProblem(429);
 }
-app.MapOpenApi();
+app.MapOpenApi().AllowAnonymous();
 
 app.MapDesktopUpdates();
 
@@ -524,6 +581,7 @@ var api = app.MapGroup("/v1").RequireAuthorization()
     .ProducesProblem(400).ProducesProblem(401).ProducesProblem(403).ProducesProblem(404)
     .ProducesProblem(409).ProducesProblem(429).ProducesProblem(503);
 var platformApi = api.MapGroup("/platform");
+api.MapPlatformOperations();
 platformApi.MapGet("/me", async (PlatformService platform, HttpContext context, CancellationToken ct) =>
     TypedResults.Ok(await platform.Identity(context, ct))).WithName("ReadPlatformIdentity");
 platformApi.MapGet("/stores", async (int offset, PlatformService platform, HttpContext context, CancellationToken ct) =>

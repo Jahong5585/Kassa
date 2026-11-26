@@ -59,6 +59,7 @@ services:
       - ./db/046_product_scale_codes.sql:/docker-entrypoint-initdb.d/046_product_scale_codes.sql:ro
       - ./db/047_supplier_stock_links.sql:/docker-entrypoint-initdb.d/047_supplier_stock_links.sql:ro
       - ./db/048_supplier_trade.sql:/docker-entrypoint-initdb.d/048_supplier_trade.sql:ro
+      - ./db/049_platform_operations.sql:/docker-entrypoint-initdb.d/049_platform_operations.sql:ro
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U kasa_owner -d kasa"]
       interval: 2s
