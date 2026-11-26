@@ -21,10 +21,18 @@ cd D:\CodexProjects\Kassa
 ## Сеть и OIDC
 
 - API и Keycloak: `https://kassa.qr-space.uz/`
+- Панель разработчика: `https://kassa.qr-space.uz/platform-admin/`
 - локальный origin Cloudflare Tunnel: `http://localhost:3500`
 - Path в опубликованном приложении: пустой
 - PostgreSQL: только `127.0.0.1:5432`
 - OIDC issuer: `https://kassa.qr-space.uz/auth/realms/kasa`
+
+Перед публикацией панели добавьте точный redirect URI
+`https://kassa.qr-space.uz/platform-admin/` и web origin
+`https://kassa.qr-space.uz` в публичный OIDC-клиент `kasa-platform-web`.
+Не используйте wildcard redirect URI. Статические файлы панели монтируются в
+Caddy только для чтения из `deploy/platform-admin`; маршруты `/auth` и API
+остаются на прежних upstream.
 - audience API: `kasa-api`
 - срок access token: 300 секунд; API отклоняет токены дольше 600 секунд
 

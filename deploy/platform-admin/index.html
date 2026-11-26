@@ -1,0 +1,61 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1,interactive-widget=resizes-content">
+  <meta name="referrer" content="no-referrer">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self' https://kassa.qr-space.uz; base-uri 'none'; form-action 'self'; object-src 'none'">
+  <title>Платформа · Касса Минимаркет</title>
+  <link rel="stylesheet" href="styles.css">
+  <script type="module" src="app.mjs"></script>
+</head>
+<body>
+  <aside class="sidebar">
+    <div class="brand"><span class="brand-mark" aria-hidden="true">К</span><span>Касса<small>Минимаркет</small></span></div>
+    <div class="section-label">Платформа</div>
+    <nav aria-label="Платформа"><a class="nav-link" href="#main" aria-current="page"><span class="nav-icon" aria-hidden="true"></span>Магазины</a></nav>
+    <div class="sidebar-foot"><span class="avatar" aria-hidden="true">SA</span><span>Панель разработчика<small>Super Admin</small></span></div>
+  </aside>
+  <div class="workspace">
+    <header class="topbar"><div class="breadcrumbs"><span>Платформа</span><span aria-hidden="true">/</span><strong>Магазины</strong></div><div class="header-actions"><span id="mode" class="status" hidden></span><button id="logout" class="text-button" hidden>Выйти</button></div></header>
+    <main id="main">
+      <div class="page-title"><div><h1>Тестовые магазины</h1><p>Создавайте тестовые магазины и управляйте доступом владельцев.</p></div><button id="create" class="primary" hidden><span aria-hidden="true">+</span> Создать магазин</button></div>
+      <p id="notice" class="notice" role="status" hidden></p>
+      <section id="gate" class="panel gate" hidden>
+        <h2 id="gate-title">Вход в платформу</h2>
+        <p id="gate-copy"></p>
+        <button id="gate-action" class="primary" hidden></button>
+      </section>
+      <div id="content" hidden>
+        <div class="stats" aria-label="Сводка по загруженным магазинам">
+          <div class="stat"><span class="stat-icon accent" aria-hidden="true">▤</span><div><p>Тестовые магазины</p><strong id="count-all">0</strong></div></div>
+          <div class="stat"><span class="stat-icon positive" aria-hidden="true">✓</span><div><p>С владельцем</p><strong id="count-owned">0</strong></div></div>
+          <div class="stat"><span class="stat-icon warning" aria-hidden="true">·</span><div><p>Без владельца</p><strong id="count-unowned">0</strong></div></div>
+        </div>
+        <section class="panel registry" aria-labelledby="registry-title">
+          <div class="toolbar"><h2 id="registry-title">Реестр магазинов</h2><div class="filters"><label class="search"><span aria-hidden="true"></span><input id="search" type="search" placeholder="Поиск магазина" aria-label="Поиск магазина"></label><select id="owner-filter" aria-label="Фильтр по владельцу"><option value="all">Все статусы</option><option value="owned">С владельцем</option><option value="unowned">Без владельца</option></select><button id="reload" class="secondary reload" aria-label="Обновить список" title="Обновить список">↻</button></div></div>
+          <div class="table-scroll"><table>
+            <thead><tr><th scope="col">Магазин</th><th scope="col">Организация</th><th scope="col">Владелец</th><th scope="col">Часовой пояс</th><th scope="col"><span class="sr-only">Действия</span></th></tr></thead>
+            <tbody id="rows"></tbody>
+          </table></div>
+          <div class="table-foot"><span id="table-count" aria-live="polite"></span><button id="more" class="secondary" hidden>Загрузить ещё</button></div>
+        </section>
+      </div>
+    </main>
+  </div>
+  <dialog id="editor" aria-labelledby="editor-title"><form id="editor-form">
+    <div class="dialog-header"><div><h2 id="editor-title"></h2><p id="editor-description"></p></div><button type="button" class="close" data-close aria-label="Закрыть">×</button></div>
+    <p id="form-error" class="form-error" role="alert" hidden></p>
+    <div id="fields" class="fields"></div>
+    <div class="dialog-footer"><button type="button" class="secondary" data-close>Отмена</button><button id="submit" class="primary" type="submit">Сохранить</button></div>
+  </form></dialog>
+  <dialog id="credentials" aria-labelledby="credentials-title">
+    <div class="dialog-header"><div><h2 id="credentials-title">Временный пароль владельца</h2><p id="credential-store"></p></div><button type="button" class="close" id="close-credentials" aria-label="Закрыть">×</button></div>
+    <p class="secret-note">Пароль показывается один раз. При первом входе его необходимо сменить.</p>
+    <div class="secret-line"><div><span>Логин</span><code id="credential-login"></code></div><button class="secondary" id="copy-login">Копировать логин</button></div>
+    <div class="secret-line"><div><span>Временный пароль</span><code id="credential-password"></code></div><button class="secondary" id="copy-password">Копировать пароль</button></div>
+    <p id="copy-status" class="copy-status" role="status"></p>
+    <div class="dialog-footer"><button id="done-credentials" class="primary">Готово</button></div>
+  </dialog>
+</body>
+</html>

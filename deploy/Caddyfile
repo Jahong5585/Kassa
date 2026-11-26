@@ -9,6 +9,20 @@
         }
     }
 
+    redir /platform-admin /platform-admin/ 308
+
+    handle_path /platform-admin/* {
+        root * /srv/platform-admin
+        try_files {path} /index.html
+        header {
+            X-Content-Type-Options nosniff
+            X-Frame-Options DENY
+            Referrer-Policy no-referrer
+            Permissions-Policy "camera=(), microphone=(), geolocation=()"
+        }
+        file_server
+    }
+
     handle {
         reverse_proxy api:8080 {
             header_up X-Forwarded-Proto https
