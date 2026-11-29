@@ -20,14 +20,19 @@ export function createPlatformApi(config, getToken, send = fetch) {
     throw new Error("Invalid API origin");
   }
   async function request(path, method = "GET", payload) {
-    const token = getToken();
+    let token = await getToken(false);
     if (!token) throw new ApiError(401);
-    const headers = {Authorization: `Bearer ${token}`, Accept: "application/json"};
-    if (payload) headers["Content-Type"] = "application/json";
-    const response = await send(new URL(path, base), {
-      method, headers, body: payload ? JSON.stringify(payload) : undefined,
-      cache: "no-store", credentials: "omit", redirect: "error", referrerPolicy: "no-referrer"
-    });
+    const body = payload ? JSON.stringify(payload) : undefined;
+    const execute = current => {
+      const headers = {Authorization: `Bearer ${current}`, Accept: "application/json"};
+      if (payload) headers["Content-Type"] = "application/json";
+      return send(new URL(path, base), {
+        method, headers, body,
+        cache: "no-store", credentials: "omit", redirect: "error", referrerPolicy: "no-referrer"
+      });
+    };
+    let response = await execute(token);
+    if (response.status === 401 && (token = await getToken(true))) response = await execute(token);
     if (!response.ok) {
       const details = await response.json().catch(() => ({}));
       const code = typeof details?.code === "string" ? details.code : "";
@@ -36,19 +41,21 @@ export function createPlatformApi(config, getToken, send = fetch) {
       throw new ApiError(response.status, code, fields);
     }
     if (response.status === 204) return null;
-    const body = await response.text();
-    return body ? JSON.parse(body) : null;
+    const responseBody = await response.text();
+    return responseBody ? JSON.parse(responseBody) : null;
   }
   return {
     me: () => request("/v1/platform/me"),
     operations: (path, method = "GET", body) => request("/v1/platform/operations" + path, method, body),
     uploadRelease: async (id, file) => {
-      const token = getToken();
+      let token = await getToken(false);
       if (!token) throw new ApiError(401);
-      const response = await send(new URL("/v1/platform/operations/releases/"+encodeURIComponent(id)+"/file",base),{
-        method:"PUT",body:file,headers:{Authorization:"Bearer "+token,"Content-Type":"application/octet-stream"},
+      const execute=current=>send(new URL("/v1/platform/operations/releases/"+encodeURIComponent(id)+"/file",base),{
+        method:"PUT",body:file,headers:{Authorization:"Bearer "+current,"Content-Type":"application/octet-stream"},
         cache:"no-store",credentials:"omit",redirect:"error"
       });
+      let response=await execute(token);
+      if(response.status===401&&(token=await getToken(true)))response=await execute(token);
       if(!response.ok){const error=await response.json().catch(()=>({}));throw new ApiError(response.status,error.code??"");}
     },
     supplierAccount: body => request("/v1/platform/supplier-accounts", "POST", body),

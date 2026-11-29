@@ -7,6 +7,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 class Handler(BaseHTTPRequestHandler):
     usernames = set()
+    users = {}
 
     def do_POST(self):
         raw = self.read_body()
@@ -36,6 +37,7 @@ class Handler(BaseHTTPRequestHandler):
                 return
             self.usernames.add(username)
             subject = str(uuid.uuid4())
+            self.users[subject] = username
             self.send_response(201)
             self.send_header("Location", "/auth/admin/realms/kasa/users/" + subject)
             self.send_header("Content-Length", "0")
@@ -43,8 +45,47 @@ class Handler(BaseHTTPRequestHandler):
             return
         self.reply(404, {"error": "not_found"})
 
+    def do_PUT(self):
+        raw = self.read_body()
+        if self.headers.get("Authorization") != "Bearer fixture-token-" + "x" * 48:
+            self.reply(401, {"error": "unauthorized"})
+            return
+        prefix = "/auth/admin/realms/kasa/users/"
+        if not self.path.startswith(prefix):
+            self.reply(404, {"error": "not_found"})
+            return
+        tail = self.path[len(prefix):]
+        reset = tail.endswith("/reset-password")
+        subject = tail.removesuffix("/reset-password")
+        if subject not in self.users:
+            self.reply(404, {"error": "not_found"})
+            return
+        body = json.loads(raw or b"{}")
+        if reset:
+            if body.get("type") != "password" or body.get("temporary") is not True or len(body.get("value", "")) < 16:
+                self.reply(400, {"error": "invalid_password_reset"})
+                return
+        else:
+            username = body.get("username")
+            if not username:
+                self.reply(400, {"error": "invalid_username"})
+                return
+            if username != self.users[subject] and username in self.usernames:
+                self.reply(409, {"error": "exists"})
+                return
+            self.usernames.discard(self.users[subject])
+            self.usernames.add(username)
+            self.users[subject] = username
+        self.send_response(204)
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+
     def do_DELETE(self):
         if self.path.startswith("/auth/admin/realms/kasa/users/"):
+            subject = self.path.rsplit("/", 1)[-1]
+            username = self.users.pop(subject, None)
+            if username:
+                self.usernames.discard(username)
             self.send_response(204)
             self.send_header("Content-Length", "0")
             self.end_headers()

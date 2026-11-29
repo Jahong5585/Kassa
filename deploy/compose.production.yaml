@@ -65,6 +65,7 @@ services:
       - ../db/047_supplier_stock_links.sql:/docker-entrypoint-initdb.d/047_supplier_stock_links.sql:ro
       - ../db/048_supplier_trade.sql:/docker-entrypoint-initdb.d/048_supplier_trade.sql:ro
       - ../db/049_platform_operations.sql:/docker-entrypoint-initdb.d/049_platform_operations.sql:ro
+      - ../db/050_platform_admin_usability.sql:/docker-entrypoint-initdb.d/050_platform_admin_usability.sql:ro
       - ./init-keycloak-db.sh:/docker-entrypoint-initdb.d/100_init_keycloak.sh:ro
       - ./init-kasa-bootstrap.sh:/docker-entrypoint-initdb.d/900_init_kasa_bootstrap.sh:ro
     healthcheck:
@@ -144,6 +145,7 @@ services:
       Platform__Monitoring__StaleAfterMinutes: ${KASA_PLATFORM_STALE_AFTER_MINUTES:-5}
       Platform__Monitoring__PendingCountThreshold: ${KASA_PLATFORM_PENDING_COUNT_THRESHOLD:-10}
       Platform__Monitoring__PendingAgeMinutes: ${KASA_PLATFORM_PENDING_AGE_MINUTES:-5}
+      Platform__SupportMaximumHours: ${KASA_PLATFORM_SUPPORT_MAXIMUM_HOURS:-24}
       Cors__AllowedOrigins__0: ${KASA_PLATFORM_ADMIN_ORIGIN:-https://kassa-platform-admin.svetlane.chatgpt.site}
     volumes:
       - ${KASA_DESKTOP_UPDATES_DIR:-../artifacts/desktop-updates}:/app/desktop-updates:ro

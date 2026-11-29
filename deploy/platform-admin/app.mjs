@@ -169,7 +169,7 @@ async function start() {
   try {
     if (!demo) {
       await auth.callback();
-      if (!auth.token()) {
+      if (!await auth.token()) {
         showGate("Вход в платформу", "Войдите через сервис идентификации «Кассы».", true);
         return;
       }

@@ -66,6 +66,16 @@ for org,store,product,quantity,price in [(ORG,STORE,uid(551),7,1200),(OTHER,FORE
       INSERT INTO store_prices(org_id,store_id,product_id,unit_price,version) VALUES('{org}','{store}','{product}',{price},1);
       INSERT INTO stock_lots(org_id,store_id,product_id,id,quantity,inventory_value)
         VALUES('{org}','{store}','{product}','{uid(553)}',{quantity},{quantity*900});""")
+common=call(OPS+"/catalog?q=99001")
+assert len(common)==1 and common[0]["name"]=="Local fixture" and common[0]["barcodes"]==["99001"]
+for forbidden in ("org_id","store_id","unit_price","inventory_value","quantity","cost"):
+    assert forbidden not in common[0],(forbidden,common[0])
+OUT.append("Existing store products automatically populate the shared catalogue without tenant prices, costs or stock")
+store_catalog=call(OPS+f"/stores/{STORE}/catalog?q=99001")
+foreign_catalog=call(OPS+f"/stores/{FOREIGN}/catalog?q=99001")
+assert len(store_catalog)==1 and store_catalog[0]["quantity"]==7 and store_catalog[0]["unit_price"]==1200
+assert len(foreign_catalog)==1 and foreign_catalog[0]["quantity"]==77 and foreign_catalog[0]["unit_price"]==7000
+OUT.append("Platform store catalogue keeps prices and stock isolated between two organizations")
 check("Hardware policy rejects platform token without hardware assurance",
       lambda:call(OPS+"/me",status=403,hardware=False))
 check("Store owner cannot enter platform",lambda:call(OPS+"/me",subject="store-owner",status=403))
@@ -77,6 +87,8 @@ call(OPS+"/support",{"id":grant,"issuer":"kasa-local","subject":"support","organ
  "ticket":"TEST-1","expiresAt":time.strftime("%Y-%m-%dT%H:%M:%SZ",time.gmtime(time.time()+600)),"reason":"Test requested support"},status=204)
 check("Support sees only granted store",lambda:__import__('builtins').exec("assert [x['store_id'] for x in call(OPS+'/stores',subject='support')]==[STORE]",globals()))
 check("Support direct request to other store denied",lambda:call(OPS+f"/stores/{FOREIGN}/registers",subject="support",status=403))
+check("Support catalogue access is limited to the granted store",lambda:__import__('builtins').exec("assert len(call(OPS+f'/stores/{STORE}/catalog',subject='support'))==1",globals()))
+check("Support cannot read another store catalogue",lambda:call(OPS+f"/stores/{FOREIGN}/catalog",subject="support",status=403))
 check("Support cannot change store state",lambda:call(OPS+f"/organizations/{ORG}/stores/{STORE}/status?suspended=true",{"expectedVersion":1,"reason":"Test"},subject="support",status=403))
 sql(f"UPDATE platform_support_grants SET expires_at=now()-interval '1 second' WHERE id='{grant}'")
 check("Support session expires on the next request",lambda:call(OPS+f"/stores/{STORE}/registers",subject="support",status=403))
@@ -172,6 +184,9 @@ sql(f"""
  """)
 stock=call(f"/v1/supplier-trade/links/{link}/stock",subject="supplier-a")
 assert len(stock["items"])==1 and stock["items"][0]["itemId"]==uid(503) and stock["items"][0]["available"]==7
+supplier_catalog=call(OPS+f"/suppliers/{supplier}/catalog?q=99001")
+assert len(supplier_catalog)==1 and supplier_catalog[0]["name"]=="Own catalogue item" and supplier_catalog[0]["barcode"]=="99001"
+OUT.append("Platform administrator can search each supplier catalogue with paging")
 # A second store has no permission; a separate supplier cannot use the first supplier's link.
 sql(f"INSERT INTO trade_suppliers(id,name,created_by_issuer,created_by_subject,creation_reason) VALUES('{uid(504)}','Other fixture','kasa-local','platform-admin','Fixture'); INSERT INTO trade_supplier_accounts VALUES('kasa-local','supplier-b','{uid(504)}',true)")
 call(f"/v1/supplier-trade/links/{link}/stock",subject="supplier-b",status=404)
@@ -258,6 +273,17 @@ assert call(f"/v1/stores/{STORE}/updates?clientPlatform=Desktop",subject="store-
 call(f"/v1/stores/{STORE}/updates/{release}/file?clientPlatform=Desktop",subject="store-owner",status=404)
 OUT.append("Stopping rollout removes update availability and denies further downloads")
 
+unsigned=uid(702)
+call(OPS+"/releases",{"id":unsigned,"platform":"Desktop","version":"fixture-unsigned-test","fileName":"fixture.exe",
+ "sha256":hashlib.sha256(artifact.read_bytes()).hexdigest(),"signature":"","signerKeyId":"","apiMin":1,"apiMax":1,
+ "changes":"Unsigned test-only fixture","allowUnsignedTest":True},subject="release",status=204)
+call(OPS+f"/releases/{unsigned}/file",subject="release",method="PUT",raw=artifact.read_bytes(),status=204)
+call(OPS+f"/releases/{unsigned}/rollout",{"expectedVersion":1,"channel":"test","stores":[],"reason":"Unsigned test stage"},subject="release",status=204)
+call(OPS+f"/releases/{unsigned}/rollout",{"expectedVersion":2,"channel":"groups","stores":[STORE],"reason":"Must remain blocked"},subject="release",status=409)
+assert sql(f"SELECT signature_status FROM platform_releases WHERE id='{unsigned}'")=="unsigned_test"
+OUT.append("Unsigned Desktop artifact is accepted only as a test draft and cannot reach production groups")
+call(OPS+f"/releases/{unsigned}/rollout",{"expectedVersion":2,"channel":"stopped","stores":[],"reason":"End fixture"},subject="release",status=204)
+
 dump=Path(os.environ["KASSA_TEST_SIGNING_KEY"]).parent/"restore.dump"
 container=os.environ.get("PG_DOCKER_CONTAINER")
 if container:
@@ -292,8 +318,9 @@ assert all(x['resolved_at'] for x in call(OPS+'/incidents') if x['kind']=='backu
 OUT.append("Backup failure generates one detailed notification and resolves after a successful backup")
 audit=call(OPS+"/audit")
 assert any(row["result"]=="denied" for row in audit)
+assert all("actor_display_name" in row and "store_name" in row and "register_name" in row for row in audit)
 assert token_value not in json.dumps(audit) and KEY.decode() not in json.dumps(audit)
-OUT.append("Audit records author and denied actions without device tokens or signing keys")
+OUT.append("Audit returns human-readable actor/store/register labels and denied actions without device tokens or signing keys")
 sql("DROP DATABASE kasa_platform_restore",db="postgres")
 
 
@@ -317,13 +344,22 @@ OUT.append("Existing Keycloak provisioner issues temporary password with UPDATE_
 
 
 supplier_account=call("/v1/platform/supplier-accounts",{"organizationName":"Provisioned fixture supplier","username":"fixture.supplier",
- "firstName":"Fixture","lastName":"Supplier","email":None,"reason":"Fixture creation"})
+ "firstName":"Fixture","lastName":"Supplier","email":None,"phone":"+998901234567","reason":"Fixture creation"})
 assert supplier_account["requiredActions"]==["UPDATE_PASSWORD"]
+listed_supplier=next(x for x in call(OPS+"/suppliers") if x["id"]==supplier_account["supplierId"])
+assert listed_supplier["phone"]=="+998901234567" and listed_supplier["username"]=="fixture.supplier"
+OUT.append("Supplier phone and login are stored and displayed without exposing credentials")
+changed=call(OPS+f"/suppliers/{supplier_account['supplierId']}/credentials",
+ {"username":"fixture.supplier.changed","resetPassword":True,"expectedVersion":1,"reason":"Verified account recovery"})
+assert changed["username"]=="fixture.supplier.changed" and changed["passwordTemporary"] is True and changed["requiredActions"]==["UPDATE_PASSWORD"]
+assert len(changed["temporaryPassword"])>=16
+assert sql(f"SELECT username FROM trade_supplier_accounts WHERE supplier_id='{supplier_account['supplierId']}'")=="fixture.supplier.changed"
+OUT.append("Platform administrator can change supplier login and issue a one-time temporary password")
 invite=call(OPS+"/suppliers/"+supplier_account["supplierId"]+"/invite",{})
 call("/v1/supplier-trade/accept-invite",{"code":invite["code"]},subject=supplier_account["subject"],status=204)
 call("/v1/supplier-trade/accept-invite",{"code":invite["code"]},subject=supplier_account["subject"],status=404)
 audit_text=sql("SELECT string_agg(row_to_json(a)::text,'') FROM platform_audit a")
-assert supplier_account["temporaryPassword"] not in audit_text and invite["code"] not in audit_text
+assert supplier_account["temporaryPassword"] not in audit_text and changed["temporaryPassword"] not in audit_text and invite["code"] not in audit_text
 OUT.append("Supplier provisioning reuses Keycloak and invitation is account-bound, single-use and excluded from audit")
 
 call(OPS+"/releases",{"id":uid(999),"platform":"Desktop","version":"null-input","fileName":None,"sha256":"0"*64,
@@ -335,12 +371,19 @@ call(OPS+f"/organizations/{ORG}/stores/{STORE}/status?suspended=true",{"expected
 sql("UPDATE platform_staff SET can_write=true WHERE subject='platform-admin'")
 OUT.append("A read-only platform principal cannot mutate stores even with administrator role")
 
-create={"organizationId":uid(1001),"organizationName":"Retry fixture org","storeId":uid(1002),"storeName":"Retry fixture store","isTest":True,"reason":"Idempotency fixture"}
+create={"organizationId":uid(1001),"organizationName":"Retry fixture org","storeId":uid(1002),"storeName":"Retry fixture store","isTest":True,"reason":"Idempotency fixture",
+ "latitude":41.3111,"longitude":69.2797,"address":"Map-selected Tashkent fixture","locationSource":"map"}
 call(OPS+"/stores",create,status=204)
 call(OPS+"/stores",create,status=204)
 call(OPS+"/stores",{**create,"storeName":"Altered retry"},status=409)
 assert sql(f"SELECT count(*) FROM stores WHERE id='{uid(1002)}'")=="1"
 OUT.append("Retrying store creation is idempotent and changed-body reuse conflicts")
+created_store=next(x for x in call(OPS+"/stores") if x["store_id"]==uid(1002))
+assert float(created_store["latitude"])==41.3111 and float(created_store["longitude"])==69.2797 and created_store["location_source"]=="map"
+call(OPS+f"/organizations/{uid(1001)}/stores/{uid(1002)}/location",
+ {"latitude":41.2995,"longitude":69.2401,"address":"Manually entered fixture","source":"manual","expectedVersion":1,"reason":"Verified manual correction"},method="PUT",status=204)
+assert sql(f"SELECT location_source||':'||address FROM stores WHERE id='{uid(1002)}'")=="manual:Manually entered fixture"
+OUT.append("Store geolocation supports map selection and manual coordinates with audit-safe persistence")
 
 for path in ["/status","/team","/suppliers","/backups","/catalog","/support","/access-requests"]:
     call(OPS+path)
@@ -362,7 +405,7 @@ OUT.append("A matching store UUID in another organization cannot bypass support 
 sql(f"UPDATE platform_support_grants SET expires_at=now()-interval '1 second' WHERE id='{scope_grant}'")
 assert call(OPS+'/incidents',subject='support')==[] and call(OPS+'/audit',subject='support')==[]
 OUT.append("Expired support sessions stop incident and audit visibility on the next request")
-call(OPS+f"/organizations/{uid(1001)}/stores/{uid(1002)}/name",{"name":"Renamed fixture point","expectedVersion":1,"reason":"Rename check"},method="PUT",status=204)
+call(OPS+f"/organizations/{uid(1001)}/stores/{uid(1002)}/name",{"name":"Renamed fixture point","expectedVersion":2,"reason":"Rename check"},method="PUT",status=204)
 assert sql(f"SELECT name FROM stores WHERE id='{uid(1002)}'")=="Renamed fixture point"
 assert any(x['action']=='assign_owner' for x in call(OPS+'/audit'))
 OUT.append("Store rename checks version and owner changes are visible in the unified audit")

@@ -5,7 +5,7 @@ using Npgsql;
 namespace Kasa.Api;
 
 public sealed record CreatePlatformSupplierAccount(string OrganizationName, string Username, string Reason,
-    string? FirstName, string? LastName, string? Email);
+    string? FirstName, string? LastName, string? Email, string? Phone = null);
 
 internal sealed partial class PlatformService(NpgsqlDataSource source, IConfiguration configuration, LocalTestDeveloperMode mode,
     TemporaryPlatformDeveloperAccess temporaryDeveloper, IdentityProvisioningService identities)
@@ -16,6 +16,7 @@ internal sealed partial class PlatformService(NpgsqlDataSource source, IConfigur
     {
         var name = ValidateName(request.OrganizationName);
         var reason = ValidateReason(request.Reason);
+        var phone = PlatformOperations.Phone(request.Phone);
         await using (var db = await source.OpenConnectionAsync(ct))
         await using (var tx = await db.BeginTransactionAsync(ct))
             await Require(db, tx, context, write: true, ct);
@@ -27,10 +28,10 @@ internal sealed partial class PlatformService(NpgsqlDataSource source, IConfigur
             var permission = await Require(db, tx, context, write: true, ct);
             var supplierId = Guid.NewGuid();
             var issuer = configuration["Auth:Authority"]?.Trim() ?? permission.Issuer;
-            await db.Run(tx,ct,"INSERT INTO trade_suppliers (id,name,created_by_issuer,created_by_subject,creation_reason) VALUES ($1,$2,$3,$4,$5)",
-                supplierId,name,permission.Issuer,permission.Subject,reason);
-            await db.Run(tx,ct,"INSERT INTO trade_supplier_accounts (issuer,subject,supplier_id) VALUES ($1,$2,$3)",
-                issuer,account.Subject,supplierId);
+            await db.Run(tx,ct,"INSERT INTO trade_suppliers (id,name,phone,created_by_issuer,created_by_subject,creation_reason) VALUES ($1,$2,NULLIF($3,''),$4,$5,$6)",
+                supplierId,name,phone ?? "",permission.Issuer,permission.Subject,reason);
+            await db.Run(tx,ct,"INSERT INTO trade_supplier_accounts (issuer,subject,supplier_id,username) VALUES ($1,$2,$3,$4)",
+                issuer,account.Subject,supplierId,account.Username);
             await PlatformOperations.Log(db,tx,context,"supplier.created",reason,ct);
             await tx.CommitAsync(ct);
             return new { supplierId, organizationName=name, role="supplier", account.Subject, account.Username, account.TemporaryPassword,

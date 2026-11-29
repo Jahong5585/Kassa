@@ -32,6 +32,7 @@ internal sealed record IdentityProvisioningOptions(bool Enabled, Uri? BaseUrl, s
 }
 
 internal sealed record ProvisionedIdentity(string Subject, string Username, string TemporaryPassword);
+internal sealed record UpdatedIdentity(string Username, string? TemporaryPassword);
 
 internal sealed partial class IdentityProvisioningService(HttpClient client, IdentityProvisioningOptions options)
 {
@@ -88,6 +89,45 @@ internal sealed partial class IdentityProvisioningService(HttpClient client, Ide
         {
             // Best-effort compensation; Keycloak admin events retain evidence if deletion fails.
         }
+    }
+
+    internal async Task<UpdatedIdentity> UpdateCredentials(string subject, string? usernameValue,
+        bool resetPassword, CancellationToken ct)
+    {
+        if (!options.Enabled || options.BaseUrl is null) throw new PosError(503, "identity_provisioning_disabled");
+        if (subject.Length is < 1 or > 256) throw new PosError(400, "invalid_identity_subject");
+        var username = usernameValue?.Trim() ?? "";
+        if (!UsernamePattern().IsMatch(username)) throw new PosError(400, "invalid_identity_username");
+        var token = await AdminToken(ct);
+        using (var request = new HttpRequestMessage(HttpMethod.Put,
+            $"admin/realms/{Uri.EscapeDataString(options.Realm)}/users/{Uri.EscapeDataString(subject)}"))
+        {
+            request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", token);
+            request.Content = JsonContent.Create(new { username });
+            using var response = await client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, ct);
+            if (response.StatusCode == HttpStatusCode.Conflict) throw new PosError(409, "identity_username_conflict");
+            if (response.StatusCode == HttpStatusCode.NotFound) throw new PosError(404, "identity_not_found");
+            if (response.StatusCode != HttpStatusCode.NoContent)
+                throw new PosError(503, "identity_provisioning_unavailable");
+        }
+        if (!resetPassword) return new(username, null);
+        var temporaryPassword = GeneratePassword();
+        using (var request = new HttpRequestMessage(HttpMethod.Put,
+            $"admin/realms/{Uri.EscapeDataString(options.Realm)}/users/{Uri.EscapeDataString(subject)}/reset-password"))
+        {
+            request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", token);
+            request.Content = JsonContent.Create(new
+            {
+                type = "password",
+                value = temporaryPassword,
+                temporary = true
+            });
+            using var response = await client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, ct);
+            if (response.StatusCode == HttpStatusCode.NotFound) throw new PosError(404, "identity_not_found");
+            if (response.StatusCode != HttpStatusCode.NoContent)
+                throw new PosError(503, "identity_provisioning_unavailable");
+        }
+        return new(username, temporaryPassword);
     }
 
     private async Task<string> AdminToken(CancellationToken ct)

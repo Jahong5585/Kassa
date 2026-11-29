@@ -19,44 +19,51 @@ internal sealed partial class PlatformOperations
     }
     public async Task CreateRelease(HttpContext ctx, OpsRelease input, CancellationToken ct)
     {
+        var unsignedTest = input.AllowUnsignedTest && input.Platform == "Desktop" &&
+            string.IsNullOrWhiteSpace(input.Signature) && string.IsNullOrWhiteSpace(input.SignerKeyId);
         if (input.Id == Guid.Empty || input.Platform is not ("Desktop" or "Android") ||
            input.ApiMin < 1 || input.ApiMax < input.ApiMin || input.Sha256.Length != 64 || !input.Sha256.All(Uri.IsHexDigit) ||
            Path.GetFileName(input.FileName) != input.FileName ||
-           !input.FileName.EndsWith(input.Platform == "Desktop" ? ".exe" : ".apk", StringComparison.OrdinalIgnoreCase))
+           !input.FileName.EndsWith(input.Platform == "Desktop" ? ".exe" : ".apk", StringComparison.OrdinalIgnoreCase) ||
+           (!unsignedTest && (string.IsNullOrWhiteSpace(input.Signature) || string.IsNullOrWhiteSpace(input.SignerKeyId))))
             throw new PosError(400, "invalid_release");
         await using var db = await source.OpenConnectionAsync(ct);
         await using var tx = await db.BeginTransactionAsync(ct);
         await Require(db, tx, ctx, ["release"], null, ct);
         var keys = configuration.GetSection("Platform:ReleaseSignerKeys").Get<Dictionary<string, string>>() ?? [];
-        if (!keys.ContainsKey(input.SignerKeyId))
+        if (!unsignedTest && !keys.ContainsKey(input.SignerKeyId))
             throw new PosError(400, "release_signer_not_trusted");
         await db.Run(tx, ct, """
-          INSERT INTO platform_releases(id,platform,version,file_name,sha256,signature,signer_key_id,api_min,api_max,changes)
-          VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)
+          INSERT INTO platform_releases(id,platform,version,file_name,sha256,signature,signer_key_id,api_min,api_max,changes,signature_status)
+          VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)
           """, input.Id, input.Platform, Text(input.Version, 40), Text(input.FileName, 120), input.Sha256.ToLowerInvariant(),
-          Text(input.Signature, 1500), input.SignerKeyId, input.ApiMin, input.ApiMax, Text(input.Changes, 4000));
-        await Log(db, tx, ctx, "release.created", "Подготовка выпуска", ct);
+          unsignedTest ? "" : Text(input.Signature, 1500), unsignedTest ? "" : Text(input.SignerKeyId, 120),
+          input.ApiMin, input.ApiMax, Text(input.Changes, 4000), unsignedTest ? "unsigned_test" : "verified");
+        await Log(db, tx, ctx, "release.created", unsignedTest ? "Неподписанный тестовый черновик" : "Подготовка подписанного выпуска", ct);
         await tx.CommitAsync(ct);
     }
     private async Task VerifyArtifact(NpgsqlConnection db, NpgsqlTransaction tx, Guid id, string path, CancellationToken ct)
     {
-        await using var cmd = db.Sql(tx, "SELECT sha256,signature,signer_key_id FROM platform_releases WHERE id=$1 FOR UPDATE", id);
+        await using var cmd = db.Sql(tx, "SELECT sha256,signature,signer_key_id,signature_status FROM platform_releases WHERE id=$1 FOR UPDATE", id);
         await using var rows = await cmd.ExecuteReaderAsync(ct);
         if (!await rows.ReadAsync(ct))
             throw new PosError(404, "release_not_found");
         var expected = rows.GetString(0);
         var signature = rows.GetString(1);
         var keyId = rows.GetString(2);
+        var signatureStatus = rows.GetString(3);
         await rows.DisposeAsync();
-        var pem = configuration[$"Platform:ReleaseSignerKeys:{keyId}"] ?? throw new PosError(409, "release_signer_not_trusted");
         await using var file = File.OpenRead(path);
         var digest = await SHA256.HashDataAsync(file, ct);
+        if (!Convert.ToHexStringLower(digest).Equals(expected, StringComparison.Ordinal))
+            throw new PosError(400, "release_checksum_invalid");
+        if (signatureStatus == "unsigned_test") return;
+        var pem = configuration[$"Platform:ReleaseSignerKeys:{keyId}"] ?? throw new PosError(409, "release_signer_not_trusted");
         try
         {
             using var rsa = RSA.Create();
             rsa.ImportFromPem(pem);
-            if (!Convert.ToHexStringLower(digest).Equals(expected, StringComparison.Ordinal) ||
-              !rsa.VerifyHash(digest, Convert.FromBase64String(signature), HashAlgorithmName.SHA256, RSASignaturePadding.Pss))
+            if (!rsa.VerifyHash(digest, Convert.FromBase64String(signature), HashAlgorithmName.SHA256, RSASignaturePadding.Pss))
                 throw new PosError(400, "release_signature_invalid");
         }
         catch (FormatException) { throw new PosError(400, "release_signature_invalid"); }
@@ -85,7 +92,8 @@ internal sealed partial class PlatformOperations
                 if (await state.ExecuteScalarAsync(ct) as string != "draft")
                     throw new PosError(409, "release_not_draft");
             File.Move(staging, Path.Combine(ReleaseDirectory, id.ToString()), true);
-            await Log(db, tx, ctx, "release.verified", "Подпись и SHA-256 проверены", ct);
+            await db.Run(tx, ct, "UPDATE platform_releases SET file_size=$2 WHERE id=$1", id, new FileInfo(Path.Combine(ReleaseDirectory, id.ToString())).Length);
+            await Log(db, tx, ctx, "release.verified", "Файл и SHA-256 проверены; подпись обязательна перед рабочим распространением", ct);
             await tx.CommitAsync(ct);
         }
         finally { if (File.Exists(staging)) File.Delete(staging); }
@@ -97,11 +105,16 @@ internal sealed partial class PlatformOperations
         await using var db = await source.OpenConnectionAsync(ct);
         await using var tx = await db.BeginTransactionAsync(ct);
         await Require(db, tx, ctx, ["release"], null, ct);
-        await using (var locked = db.Sql(tx, "SELECT channel FROM platform_releases WHERE id=$1 AND revision=$2 FOR UPDATE", id, input.ExpectedVersion))
+        await using (var locked = db.Sql(tx, "SELECT channel,signature_status FROM platform_releases WHERE id=$1 AND revision=$2 FOR UPDATE", id, input.ExpectedVersion))
         {
-            var current = await locked.ExecuteScalarAsync(ct) as string ?? throw new PosError(409, "release_changed");
+            await using var row = await locked.ExecuteReaderAsync(ct);
+            if (!await row.ReadAsync(ct)) throw new PosError(409, "release_changed");
+            var current = row.GetString(0);
+            var signatureStatus = row.GetString(1);
             if (input.Channel == "groups" && current is not ("test" or "groups"))
                 throw new PosError(409, "test_rollout_required");
+            if (input.Channel == "groups" && signatureStatus != "verified")
+                throw new PosError(409, "release_signature_required");
         }
         if (input.Channel != "stopped")
         {

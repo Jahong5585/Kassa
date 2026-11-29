@@ -37,7 +37,13 @@ internal sealed partial class PlatformOperations
         await using var db = await source.OpenConnectionAsync(ct);
         await using var tx = await db.BeginTransactionAsync(ct);
         await Require(db, tx, ctx, ["administrator"], null, ct);
-        var result = await Query(db, tx, "SELECT t.issuer,t.subject,t.role,p.active FROM platform_team_roles t JOIN platform_staff p USING(issuer,subject) ORDER BY t.subject,t.role LIMIT $1 OFFSET $2", ct, page.Limit + 1, page.Offset);
+        var result = await Query(db, tx, """
+          SELECT t.issuer,t.subject,t.role,p.active,l.username,
+            coalesce(l.display_name,l.username,t.subject) AS display_name
+          FROM platform_team_roles t JOIN platform_staff p USING(issuer,subject)
+          LEFT JOIN platform_identity_labels l USING(issuer,subject)
+          ORDER BY coalesce(l.display_name,l.username,t.subject),t.role LIMIT $1 OFFSET $2
+          """, ct, page.Limit + 1, page.Offset);
         return CompletePage(ctx, result, page.Offset, page.Limit);
     }
     public async Task Acknowledge(HttpContext ctx, Guid id, CancellationToken ct)
@@ -76,7 +82,15 @@ internal sealed partial class PlatformOperations
         await using var db = await source.OpenConnectionAsync(ct);
         await using var tx = await db.BeginTransactionAsync(ct);
         await Require(db, tx, ctx, ["administrator"], null, ct);
-        var result = await Query(db, tx, "SELECT * FROM platform_access_requests ORDER BY created_at DESC,id DESC LIMIT $1 OFFSET $2", ct, page.Limit + 1, page.Offset);
+        var result = await Query(db, tx, """
+          SELECT r.*,o.name AS organization_name,s.name AS store_name,
+            coalesce(l.display_name,l.username,r.requested_by) AS requested_by_name
+          FROM platform_access_requests r
+          JOIN organizations o ON o.id=r.org_id
+          JOIN stores s ON (s.org_id,s.id)=(r.org_id,r.store_id)
+          LEFT JOIN platform_identity_labels l ON l.subject=r.requested_by
+          ORDER BY r.created_at DESC,r.id DESC LIMIT $1 OFFSET $2
+          """, ct, page.Limit + 1, page.Offset);
         return CompletePage(ctx, result, page.Offset, page.Limit);
     }
     public async Task RecordRecoveryRequest(HttpContext ctx, OpsRecoveryRequest input, CancellationToken ct)

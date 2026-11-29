@@ -7,16 +7,19 @@ using Npgsql;
 namespace Kasa.Api;
 
 public sealed record OpsChange(int ExpectedVersion, string Reason);
-public sealed record OpsStore(Guid OrganizationId, string OrganizationName, Guid StoreId, string StoreName, bool IsTest, string Reason);
+public sealed record OpsStore(Guid OrganizationId, string OrganizationName, Guid StoreId, string StoreName, bool IsTest, string Reason,
+    decimal? Latitude = null, decimal? Longitude = null, string? Address = null, string? LocationSource = null);
 public sealed record OpsSupport(Guid Id, string Issuer, string Subject, Guid OrganizationId, Guid StoreId, string Ticket, DateTime ExpiresAt, string Reason);
 public sealed record OpsHeartbeat(Guid DeviceId, string Platform, string ClientVersion, int PendingCount, DateTime? OldestPendingAt, string? ErrorCode, string? RequestId, string? UpdateError);
 public sealed record OpsBackup(Guid Id, string Kind, bool Succeeded, string CheckedDatabase, string Checksum, string? ErrorCode);
 public sealed record OpsCommon(Guid Id, Guid StoreId, string Name, string Barcode, string Unit, bool RequiresExpiry);
 public sealed record OpsMerge(Guid SourceId, Guid TargetId, string PreviewHash, string Reason);
-public sealed record OpsRelease(Guid Id, string Platform, string Version, string FileName, string Sha256, string Signature, string SignerKeyId, int ApiMin, int ApiMax, string Changes);
+public sealed record OpsRelease(Guid Id, string Platform, string Version, string FileName, string Sha256, string Signature, string SignerKeyId, int ApiMin, int ApiMax, string Changes,
+    bool AllowUnsignedTest = false);
 public sealed record OpsRollout(int ExpectedVersion, string Channel, Guid[] Stores, string Reason);
 
-internal sealed partial class PlatformOperations(NpgsqlDataSource source, PlatformService platform, IConfiguration configuration)
+internal sealed partial class PlatformOperations(NpgsqlDataSource source, PlatformService platform, IConfiguration configuration,
+    IdentityProvisioningService identities)
 {
     internal sealed record StoreOperationScope(string Issuer, string Subject, string[] Roles, Guid Organization);
 
@@ -27,10 +30,30 @@ internal sealed partial class PlatformOperations(NpgsqlDataSource source, Platfo
             throw new PosError(400, "invalid_platform_input");
         return text;
     }
+    internal static string? Phone(string? value)
+    {
+        if (string.IsNullOrWhiteSpace(value)) return null;
+        var phone = value.Trim().Replace(" ", "").Replace("-", "").Replace("(", "").Replace(")", "");
+        if (!System.Text.RegularExpressions.Regex.IsMatch(phone, "^\\+[1-9][0-9]{7,14}$"))
+            throw new PosError(400, "invalid_phone");
+        return phone;
+    }
     internal async Task<(string Issuer, string Subject, string[] Roles)> Require(NpgsqlConnection db, NpgsqlTransaction tx,
         HttpContext ctx, string[] roles, Guid? store, CancellationToken ct)
     {
         var who = await platform.Require(db, tx, ctx, false, ct, operations: true);
+        var username = ctx.User.FindFirst("preferred_username")?.Value?.Trim();
+        var displayName = ctx.User.FindFirst("name")?.Value?.Trim();
+        if (string.IsNullOrWhiteSpace(displayName)) displayName = username;
+        if (string.IsNullOrWhiteSpace(displayName)) displayName = who.Subject;
+        if (displayName.Length > 200) displayName = displayName[..200];
+        if (username?.Length > 100) username = username[..100];
+        await db.Run(tx, ct, """
+          INSERT INTO platform_identity_labels(issuer,subject,username,display_name)
+          VALUES($1,$2,NULLIF($3,''),$4)
+          ON CONFLICT(issuer,subject) DO UPDATE SET username=excluded.username,
+            display_name=excluded.display_name,updated_at=statement_timestamp()
+          """, who.Issuer, who.Subject, username ?? "", displayName);
         await using var cmd = db.Sql(tx, "SELECT role FROM platform_team_roles WHERE issuer=$1 AND subject=$2", who.Issuer, who.Subject);
         List<string> assigned = [];
         await using (var rows = await cmd.ExecuteReaderAsync(ct))
@@ -158,7 +181,7 @@ internal sealed partial class PlatformOperations(NpgsqlDataSource source, Platfo
         var who = await Require(db, tx, ctx, ["administrator", "support"], null, ct);
         var result = await Query(db, tx, """
           SELECT o.id AS organization_id,o.name AS organization_name,s.id AS store_id,s.name AS store_name,
-            s.is_test,s.platform_version AS version,
+            s.is_test,s.platform_version AS version,s.latitude,s.longitude,s.address,s.location_source,
             CASE WHEN $2 THEN (SELECT st.subject FROM staff st JOIN staff_stores ss ON (ss.org_id,ss.staff_id)=(st.org_id,st.id)
                JOIN staff_store_roles sr ON (sr.org_id,sr.store_id,sr.staff_id)=(ss.org_id,ss.store_id,ss.staff_id)
                WHERE ss.org_id=s.org_id AND ss.store_id=s.id AND ss.active AND st.active AND sr.role='owner' LIMIT 1) END AS owner_subject,
@@ -174,7 +197,9 @@ internal sealed partial class PlatformOperations(NpgsqlDataSource source, Platfo
     }
     public async Task CreateStore(HttpContext ctx, OpsStore input, CancellationToken ct)
     {
-        if (input.OrganizationId == Guid.Empty || input.StoreId == Guid.Empty)
+        if (input.OrganizationId == Guid.Empty || input.StoreId == Guid.Empty ||
+            input.Latitude.HasValue != input.Longitude.HasValue || input.Latitude is < -90 or > 90 ||
+            input.Longitude is < -180 or > 180 || input.LocationSource is not (null or "map" or "manual" or "device"))
             throw new PosError(400, "invalid_platform_input");
         await using var db = await source.OpenConnectionAsync(ct);
         await using var tx = await db.BeginTransactionAsync(ct);
@@ -185,8 +210,13 @@ internal sealed partial class PlatformOperations(NpgsqlDataSource source, Platfo
           input.OrganizationId, input.OrganizationName.Trim(), input.IsTest))
             if (await existing.ExecuteScalarAsync(ct) is null)
                 throw new PosError(409, "organization_conflict");
-        var inserted = await db.Run(tx, ct, "INSERT INTO stores(org_id,id,name,time_zone,is_test,platform_version) VALUES($1,$2,$3,'Asia/Tashkent',$4,1) ON CONFLICT DO NOTHING",
-          input.OrganizationId, input.StoreId, Text(input.StoreName, 120), input.IsTest);
+        var address = string.IsNullOrWhiteSpace(input.Address) ? null : Text(input.Address, 300);
+        var inserted = await db.Run(tx, ct, """
+          INSERT INTO stores(org_id,id,name,time_zone,is_test,platform_version,latitude,longitude,address,location_source)
+          VALUES($1,$2,$3,'Asia/Tashkent',$4,1,$5,$6,NULLIF($7,''),NULLIF($8,'')) ON CONFLICT DO NOTHING
+          """, input.OrganizationId, input.StoreId, Text(input.StoreName, 120), input.IsTest,
+          input.Latitude.HasValue ? input.Latitude.Value : DBNull.Value,
+          input.Longitude.HasValue ? input.Longitude.Value : DBNull.Value, address ?? "", input.LocationSource ?? "");
         if (inserted == 0)
         {
             await using var replay = db.Sql(tx, "SELECT 1 FROM stores WHERE org_id=$1 AND id=$2 AND name=$3 AND is_test=$4",
@@ -349,14 +379,21 @@ internal sealed partial class PlatformOperations(NpgsqlDataSource source, Platfo
         await using var tx = await db.BeginTransactionAsync(ct);
         var who = await Require(db, tx, ctx, ["administrator", "support"], null, ct);
         var result = await Query(db, tx, """
-          SELECT id,issuer,subject,org_id,store_id,ticket,expires_at,revoked_at,version FROM platform_support_grants
-           WHERE $1 OR (issuer=$2 AND subject=$3) ORDER BY expires_at DESC,id DESC LIMIT $4 OFFSET $5
+          SELECT g.id,g.issuer,g.subject,g.org_id,g.store_id,g.ticket,g.expires_at,g.revoked_at,g.version,
+            coalesce(l.display_name,l.username,g.subject) AS display_name,l.username,
+            o.name AS organization_name,s.name AS store_name
+          FROM platform_support_grants g
+          JOIN organizations o ON o.id=g.org_id
+          JOIN stores s ON (s.org_id,s.id)=(g.org_id,g.store_id)
+          LEFT JOIN platform_identity_labels l ON (l.issuer,l.subject)=(g.issuer,g.subject)
+          WHERE $1 OR (g.issuer=$2 AND g.subject=$3) ORDER BY g.expires_at DESC,g.id DESC LIMIT $4 OFFSET $5
           """, ct, who.Roles.Contains("administrator"), who.Issuer, who.Subject, page.Limit + 1, page.Offset);
         return CompletePage(ctx, result, page.Offset, page.Limit);
     }
     public async Task GrantSupport(HttpContext ctx, OpsSupport input, CancellationToken ct)
     {
-        if (input.ExpiresAt <= DateTime.UtcNow || input.ExpiresAt > DateTime.UtcNow.AddHours(8))
+        var maximumHours = Math.Clamp(configuration.GetValue<int?>("Platform:SupportMaximumHours") ?? 24, 1, 168);
+        if (input.ExpiresAt <= DateTime.UtcNow || input.ExpiresAt > DateTime.UtcNow.AddHours(maximumHours))
             throw new PosError(400, "support_expiry_invalid");
         await using var db = await source.OpenConnectionAsync(ct);
         await using var tx = await db.BeginTransactionAsync(ct);
@@ -385,19 +422,26 @@ internal sealed partial class PlatformOperations(NpgsqlDataSource source, Platfo
         await using var db = await source.OpenConnectionAsync(ct);
         await using var tx = await db.BeginTransactionAsync(ct);
         await Require(db, tx, ctx, ["administrator"], null, ct);
-        var result = await Query(db, tx,
-            "SELECT id,name,active,created_at FROM trade_suppliers ORDER BY name,id LIMIT $1 OFFSET $2", ct,
+        var result = await Query(db, tx, """
+            SELECT s.id,s.name,s.phone,s.active,s.created_at,s.version,a.username,a.subject,
+              (SELECT count(*) FROM trade_items i WHERE i.supplier_id=s.id) AS catalog_count
+            FROM trade_suppliers s
+            LEFT JOIN LATERAL (SELECT username,subject FROM trade_supplier_accounts
+              WHERE supplier_id=s.id AND active ORDER BY subject LIMIT 1) a ON true
+            ORDER BY s.name,s.id LIMIT $1 OFFSET $2
+            """, ct,
             page.Limit + 1, page.Offset);
         return CompletePage(ctx, result, page.Offset, page.Limit);
     }
-    public async Task SupplierStatus(HttpContext ctx, Guid id, bool active, string reason, CancellationToken ct)
+    public async Task SupplierStatus(HttpContext ctx, Guid id, bool active, OpsChange input, CancellationToken ct)
     {
         await using var db = await source.OpenConnectionAsync(ct);
         await using var tx = await db.BeginTransactionAsync(ct);
         await Require(db, tx, ctx, ["administrator"], null, ct);
-        if (await db.Run(tx, ct, "UPDATE trade_suppliers SET active=$2 WHERE id=$1", id, active) != 1)
-            throw new PosError(404, "supplier_not_found");
-        await Log(db, tx, ctx, active ? "supplier.resumed" : "supplier.suspended", reason, ct);
+        if (await db.Run(tx, ct, "UPDATE trade_suppliers SET active=$2,version=version+1 WHERE id=$1 AND version=$3", id, active, input.ExpectedVersion) != 1)
+            throw new PosError(409, "supplier_changed");
+        await db.Run(tx, ct, "UPDATE trade_supplier_accounts SET active=$2 WHERE supplier_id=$1", id, active);
+        await Log(db, tx, ctx, active ? "supplier.resumed" : "supplier.suspended", input.Reason, ct);
         await tx.CommitAsync(ct);
     }
     public async Task<JsonArray> Backups(HttpContext ctx, int? offset, int? limit, CancellationToken ct)
@@ -432,15 +476,21 @@ internal sealed partial class PlatformOperations(NpgsqlDataSource source, Platfo
         await using var tx = await db.BeginTransactionAsync(ct);
         var who = await Require(db, tx, ctx, ["administrator", "support"], store, ct);
         var resultRows = await Query(db, tx, """
-          SELECT * FROM platform_audit a WHERE
+          SELECT a.*,coalesce(l.display_name,l.username,a.subject) AS actor_display_name,l.username AS actor_username,
+            s.name AS store_name,r.name AS register_name
+          FROM platform_audit a
+          LEFT JOIN platform_identity_labels l ON (l.issuer,l.subject)=(a.issuer,a.subject)
+          LEFT JOIN stores s ON (s.org_id,s.id)=(a.org_id,a.store_id)
+          LEFT JOIN registers r ON (r.org_id,r.store_id,r.id)=(a.org_id,a.store_id,a.register_id)
+          WHERE
             ($1 OR EXISTS(SELECT 1 FROM platform_support_grants g WHERE g.issuer=$2 AND g.subject=$3 AND
              g.store_id=a.store_id AND g.org_id=a.org_id AND g.revoked_at IS NULL AND g.expires_at>statement_timestamp()))
-            AND ($4='00000000-0000-0000-0000-000000000000'::uuid OR store_id=$4)
-            AND ($5='' OR subject=$5) AND ($6='' OR action=$6) AND ($7='' OR result=$7)
-            AND occurred_at BETWEEN $8 AND $9
-            AND ($10='00000000-0000-0000-0000-000000000000'::uuid OR device_id=$10)
-            AND ($11='00000000-0000-0000-0000-000000000000'::uuid OR register_id=$11)
-            ORDER BY occurred_at DESC,id DESC LIMIT $12 OFFSET $13
+            AND ($4='00000000-0000-0000-0000-000000000000'::uuid OR a.store_id=$4)
+            AND ($5='' OR a.subject=$5) AND ($6='' OR a.action=$6) AND ($7='' OR a.result=$7)
+            AND a.occurred_at BETWEEN $8 AND $9
+            AND ($10='00000000-0000-0000-0000-000000000000'::uuid OR a.device_id=$10)
+            AND ($11='00000000-0000-0000-0000-000000000000'::uuid OR a.register_id=$11)
+            ORDER BY a.occurred_at DESC,a.id DESC LIMIT $12 OFFSET $13
           """, ct, who.Roles.Contains("administrator"), who.Issuer, who.Subject, store ?? Guid.Empty, actor ?? "", action ?? "", result ?? "",
           from ?? DateTime.UtcNow.AddDays(-30), to ?? DateTime.UtcNow, device ?? Guid.Empty, register ?? Guid.Empty,
           page.Limit + 1, page.Offset);

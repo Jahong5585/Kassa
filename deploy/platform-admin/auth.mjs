@@ -7,7 +7,10 @@ const random = () => encode(crypto.getRandomValues(new Uint8Array(32)));
 
 export function createAuth(config) {
   let accessToken = "";
+  let refreshToken = "";
   let expires = 0;
+  let refreshing = null;
+  let endpointPromise = null;
 
   async function metadata() {
     const issuer = new URL(config.issuer);
@@ -30,6 +33,60 @@ export function createAuth(config) {
     return {authorize: validEndpoint(doc.authorization_endpoint), token: validEndpoint(doc.token_endpoint)};
   }
 
+  function endpoints() {
+    endpointPromise ??= metadata().catch(error => {
+      endpointPromise = null;
+      throw error;
+    });
+    return endpointPromise;
+  }
+
+  function clearTokens() {
+    accessToken = "";
+    refreshToken = "";
+    expires = 0;
+  }
+
+  function acceptToken(token, previousRefresh = "") {
+    if (typeof token.access_token !== "string" || !token.access_token ||
+        token.token_type?.toLowerCase() !== "bearer" || !Number.isFinite(token.expires_in) || token.expires_in <= 0) {
+      throw new Error("Invalid access token response");
+    }
+    accessToken = token.access_token;
+    refreshToken = typeof token.refresh_token === "string" && token.refresh_token ? token.refresh_token : previousRefresh;
+    expires = Date.now() + token.expires_in * 1000;
+  }
+
+  async function currentToken(forceRefresh = false) {
+    if (!forceRefresh && accessToken && Date.now() < expires - 30_000) return accessToken;
+    if (!refreshToken) return accessToken && Date.now() < expires ? accessToken : "";
+    if (refreshing) return refreshing;
+    refreshing = (async () => {
+      const previousRefresh = refreshToken;
+      try {
+        const oidc = await endpoints();
+        const response = await fetch(oidc.token, {
+          method: "POST", credentials: "omit", cache: "no-store", redirect: "error",
+          body: new URLSearchParams({
+            grant_type: "refresh_token", client_id: config.clientId, refresh_token: previousRefresh
+          })
+        });
+        if (!response.ok) {
+          clearTokens();
+          return "";
+        }
+        acceptToken(await response.json(), previousRefresh);
+        return accessToken;
+      } catch {
+        clearTokens();
+        return "";
+      } finally {
+        refreshing = null;
+      }
+    })();
+    return refreshing;
+  }
+
   function redirectUri() {
     const uri = new URL(config.redirectUri);
     if (uri.protocol !== "https:" || uri.origin !== location.origin ||
@@ -40,8 +97,8 @@ export function createAuth(config) {
   }
 
   return {
-    token: () => Date.now() < expires ? accessToken : "",
-    clear: () => { accessToken = ""; expires = 0; sessionStorage.removeItem(transactionKey); },
+    token: currentToken,
+    clear: () => { clearTokens(); sessionStorage.removeItem(transactionKey); },
     async signIn() {
       const redirect = redirectUri();
       const endpoints = await metadata();
@@ -69,8 +126,8 @@ export function createAuth(config) {
           (params.has("iss") && params.get("iss") !== config.issuer)) {
         throw new Error("Invalid authorization response");
       }
-      const endpoints = await metadata();
-      const response = await fetch(endpoints.token, {
+      const oidc = await endpoints();
+      const response = await fetch(oidc.token, {
         method: "POST", credentials: "omit", cache: "no-store", redirect: "error",
         body: new URLSearchParams({
           grant_type: "authorization_code", client_id: config.clientId, code: params.get("code"),
@@ -78,13 +135,7 @@ export function createAuth(config) {
         })
       });
       if (!response.ok) throw new Error("Token exchange failed");
-      const token = await response.json();
-      if (typeof token.access_token !== "string" || !token.access_token ||
-          token.token_type?.toLowerCase() !== "bearer" || !Number.isFinite(token.expires_in) || token.expires_in <= 0) {
-        throw new Error("Invalid access token response");
-      }
-      accessToken = token.access_token;
-      expires = Date.now() + token.expires_in * 1000;
+      acceptToken(await response.json());
     }
   };
 }
