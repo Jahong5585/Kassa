@@ -15,6 +15,7 @@
         root * /srv/platform-admin
         try_files {path} /index.html
         header {
+            Cache-Control "no-cache, no-store, must-revalidate"
             X-Content-Type-Options nosniff
             X-Frame-Options DENY
             Referrer-Policy no-referrer
