@@ -147,12 +147,15 @@ export async function mountOperations(api, signOut) {
     const make=(name,label,value="",type="text")=>{const l=node("label",label),i=node("input");i.name=name;i.type=type;i.value=value;i.required=true;l.append(i);f.append(l);return i;};
     const organization=make("organizationName","Название организации"),store=make("storeName","Название точки"),address=make("address","Адрес");
     const coords=node("div","","coordinate-fields"),lat=make("latitude","Широта","41.311081","number"),lon=make("longitude","Долгота","69.240562","number");
-    lat.step=lon.step="0.000001";coords.append(lat.closest("label"),lon.closest("label"));f.append(coords,mapPicker(lat,lon));
+    let locationSource="map";const map=mapPicker(lat,lon);
+    for(const input of [lat,lon,address])input.addEventListener("input",()=>locationSource="manual");
+    map.addEventListener("click",()=>locationSource="map");
+    lat.step=lon.step="0.000001";coords.append(lat.closest("label"),lon.closest("label"));f.append(coords,map);
     const reason=make("reason","Причина создания");
     const foot=node("div","","dialog-footer"),save=node("button","Создать","primary");save.type="submit";foot.append(button("Отмена",()=>modal.close()),save);f.append(foot);
     f.addEventListener("submit",async event=>{event.preventDefault();save.disabled=true;try{await mutation("/stores",{
       organizationId:crypto.randomUUID(),organizationName:organization.value,storeId:crypto.randomUUID(),storeName:store.value,isTest:false,
-      latitude:Number(lat.value),longitude:Number(lon.value),address:address.value,locationSource:"map",reason:reason.value});modal.close();await show("stores");}
+      latitude:Number(lat.value),longitude:Number(lon.value),address:address.value,locationSource,reason:reason.value});modal.close();await show("stores");}
       catch(error){displayError(error);}finally{save.disabled=false;}});
     modal.addEventListener("close",()=>modal.remove(),{once:true});document.body.append(modal);modal.showModal();
   }
