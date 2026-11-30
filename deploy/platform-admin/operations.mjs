@@ -199,7 +199,9 @@ export async function mountOperations(api, signOut) {
     const image=node("img");image.alt="QR-код поставщика "+data.supplierCode;
     const blob=new Blob([data.svg],{type:"image/svg+xml"}),url=URL.createObjectURL(blob);image.src=url;
     const code=node("code",data.supplierCode,"supplier-code");
-    box.append(node("h2","QR-код поставщика"),node("p",data.supplierName),image,node("p","Код поставщика"),code,
+    box.append(node("h2","QR-код поставщика для магазина"),node("p",data.supplierName),
+      node("p","Покажите этот QR владельцу магазина. В приложении поставщика его сканировать не нужно: поставщик сканирует отдельное QR-приглашение, созданное магазином.","notice"),
+      image,node("p","Код поставщика"),code,
       button("Копировать код",async()=>navigator.clipboard.writeText(data.supplierCode)),
       button("Скачать QR-код",()=>{const link=node("a");link.href=url;link.download="supplier-"+data.supplierCode+".svg";link.click();}),
       button("Готово",()=>modal.close(),"primary"));
@@ -317,7 +319,7 @@ export async function mountOperations(api, signOut) {
               const result=await get("/suppliers/"+supplier.id+"/credentials","POST",{username:d.username,resetPassword:d.resetPassword==="on",expectedVersion:supplier.version,reason:d.reason});
               if(result.temporaryPassword)secret("Новый доступ поставщика",{Логин:result.username,Пароль:result.temporaryPassword});await show("suppliers");})),
           button("Каталог",()=>withError(()=>catalogView("Каталог поставщика · "+supplier.name,"/suppliers/"+supplier.id+"/catalog"))),
-          button("QR-код",()=>withError(async()=>supplierQr(await get("/suppliers/"+supplier.id+"/qr")))),
+          button("QR для магазина",()=>withError(async()=>supplierQr(await get("/suppliers/"+supplier.id+"/qr")))),
           button("Приглашение",()=>withError(async()=>{const result=await get("/suppliers/"+supplier.id+"/invite","POST",{});secret("Приглашение на 24 часа",{Код:result.code});})),
           technical("Поставщик",supplier,["id","subject"]));
         });
