@@ -423,7 +423,7 @@ internal sealed partial class PlatformOperations(NpgsqlDataSource source, Platfo
         await using var tx = await db.BeginTransactionAsync(ct);
         await Require(db, tx, ctx, ["administrator"], null, ct);
         var result = await Query(db, tx, """
-            SELECT s.id,s.name,s.phone,s.active,s.created_at,s.version,a.username,a.subject,
+            SELECT s.id,s.code AS supplier_code,s.name,s.phone,s.active,s.created_at,s.version,a.username,a.subject,
               (SELECT count(*) FROM trade_items i WHERE i.supplier_id=s.id) AS catalog_count
             FROM trade_suppliers s
             LEFT JOIN LATERAL (SELECT username,subject FROM trade_supplier_accounts

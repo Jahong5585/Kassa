@@ -127,6 +127,11 @@ internal static class PlatformOperationsRoutes
             return TypedResults.Ok(await s.SupplierCredentials(c, id, body, ct));
         }).WithName("ResetPlatformSupplierCredentials");
         ops.MapGet("/suppliers/{id:guid}/catalog", async (Guid id, string? q, int? offset, int? limit, PlatformOperations s, HttpContext c, CancellationToken ct) => TypedResults.Ok(await s.SupplierCatalog(c, id, q, offset, limit, ct))).WithName("PlatformSupplierCatalog");
+        ops.MapGet("/suppliers/{id:guid}/qr", async (Guid id, PlatformOperations s, HttpContext c, CancellationToken ct) =>
+        {
+            c.Response.Headers.CacheControl = "no-store";
+            return TypedResults.Ok(await s.SupplierQr(c, id, ct));
+        }).WithName("PlatformSupplierQrCode");
         ops.MapGet("/backups", async (int? offset, int? limit, PlatformOperations s, HttpContext c, CancellationToken ct) => TypedResults.Ok(await s.Backups(c, offset, limit, ct))).WithName("PlatformBackupResults");
         ops.MapPost("/backups", async (OpsBackup body, PlatformOperations s, HttpContext c, CancellationToken ct) => { await s.Backup(c, body, ct); return TypedResults.NoContent(); }).WithName("RecordPlatformBackupResult");
         ops.MapGet("/audit", async (Guid? store, string? actor, string? action, string? result, DateTime? from, DateTime? to, Guid? device, Guid? register, int? offset, int? limit, PlatformOperations s, HttpContext c, CancellationToken ct) => TypedResults.Ok(await s.Audit(c, store, actor, action, result, from, to, offset, limit, ct, device, register))).WithName("PlatformOperationsAudit");

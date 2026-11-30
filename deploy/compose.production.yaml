@@ -66,6 +66,7 @@ services:
       - ../db/048_supplier_trade.sql:/docker-entrypoint-initdb.d/048_supplier_trade.sql:ro
       - ../db/049_platform_operations.sql:/docker-entrypoint-initdb.d/049_platform_operations.sql:ro
       - ../db/050_platform_admin_usability.sql:/docker-entrypoint-initdb.d/050_platform_admin_usability.sql:ro
+      - ../db/051_supplier_public_code.sql:/docker-entrypoint-initdb.d/051_supplier_public_code.sql:ro
       - ./init-keycloak-db.sh:/docker-entrypoint-initdb.d/100_init_keycloak.sh:ro
       - ./init-kasa-bootstrap.sh:/docker-entrypoint-initdb.d/900_init_kasa_bootstrap.sh:ro
     healthcheck:

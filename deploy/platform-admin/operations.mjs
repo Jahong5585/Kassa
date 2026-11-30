@@ -184,6 +184,18 @@ export async function mountOperations(api, signOut) {
     modal.addEventListener("close",()=>{box.replaceChildren();modal.remove();},{once:true});
     document.body.append(modal);modal.showModal();
   }
+  function supplierQr(data){
+    const modal=node("dialog"),box=node("div","","ops-form supplier-qr");modal.className="ops-dialog";
+    const image=node("img");image.alt="QR-код поставщика "+data.supplierCode;
+    const blob=new Blob([data.svg],{type:"image/svg+xml"}),url=URL.createObjectURL(blob);image.src=url;
+    const code=node("code",data.supplierCode,"supplier-code");
+    box.append(node("h2","QR-код поставщика"),node("p",data.supplierName),image,node("p","Код поставщика"),code,
+      button("Копировать код",async()=>navigator.clipboard.writeText(data.supplierCode)),
+      button("Скачать QR-код",()=>{const link=node("a");link.href=url;link.download="supplier-"+data.supplierCode+".svg";link.click();}),
+      button("Готово",()=>modal.close(),"primary"));
+    modal.append(box);modal.addEventListener("close",()=>{URL.revokeObjectURL(url);box.replaceChildren();modal.remove();},{once:true});
+    document.body.append(modal);modal.showModal();
+  }
   async function mutation(path,body,method="POST"){await get(path,method,body);}
   async function withError(action){try{await action();}catch(e){displayError(e);}}
   async function storeCard(store){
@@ -285,9 +297,9 @@ export async function mountOperations(api, signOut) {
         stage.append(button("Создать поставщика",()=>form("Учётная запись поставщика",
           [["organizationName","Название поставщика"],["username","Логин"],["firstName","Имя"],["lastName","Фамилия"],
             ["email","Email","","email",true],["phone","Телефон в международном формате","+998","tel",true],["reason","Причина"]],async d=>{
-              const result=await api.supplierAccount(d);secret("Доступ поставщика",{Логин:result.username,Пароль:result.temporaryPassword});await show("suppliers");
+              const result=await api.supplierAccount(d);secret("Доступ поставщика",{"Код поставщика":result.supplierCode,Логин:result.username,Пароль:result.temporaryPassword});await show("suppliers");
             })));
-        table(await get("/suppliers"),{name:"Название",phone:"Телефон",username:"Логин",catalog_count:"Товаров",active:"Доступ",created_at:"Создан"},(supplier,cell)=>{
+        table(await get("/suppliers"),{supplier_code:"Код",name:"Название",phone:"Телефон",username:"Логин",catalog_count:"Товаров",active:"Доступ",created_at:"Создан"},(supplier,cell)=>{
           cell.append(button(supplier.active?"Приостановить":"Возобновить",()=>form("Доступ поставщика",[["reason","Причина"]],
             async d=>{await mutation("/suppliers/"+supplier.id+"/status?active="+!supplier.active,{expectedVersion:supplier.version,...d});await show("suppliers");})),
           button("Логин и пароль",()=>form("Доступ поставщика",[["username","Новый логин",supplier.username??""],
@@ -295,6 +307,7 @@ export async function mountOperations(api, signOut) {
               const result=await get("/suppliers/"+supplier.id+"/credentials","POST",{username:d.username,resetPassword:d.resetPassword==="on",expectedVersion:supplier.version,reason:d.reason});
               if(result.temporaryPassword)secret("Новый доступ поставщика",{Логин:result.username,Пароль:result.temporaryPassword});await show("suppliers");})),
           button("Каталог",()=>withError(()=>catalogView("Каталог поставщика · "+supplier.name,"/suppliers/"+supplier.id+"/catalog"))),
+          button("QR-код",()=>withError(async()=>supplierQr(await get("/suppliers/"+supplier.id+"/qr")))),
           button("Приглашение",()=>withError(async()=>{const result=await get("/suppliers/"+supplier.id+"/invite","POST",{});secret("Приглашение на 24 часа",{Код:result.code});})),
           technical("Поставщик",supplier,["id","subject"]));
         });

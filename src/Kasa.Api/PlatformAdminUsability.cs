@@ -1,5 +1,6 @@
 using System.Text.Json.Nodes;
 using Npgsql;
+using QRCoder;
 
 namespace Kasa.Api;
 
@@ -9,6 +10,28 @@ public sealed record OpsSupplierCredentials(string Username, bool ResetPassword,
 
 internal sealed partial class PlatformOperations
 {
+    public async Task<object> SupplierQr(HttpContext ctx, Guid supplierId, CancellationToken ct)
+    {
+        await using var db = await source.OpenConnectionAsync(ct);
+        await using var tx = await db.BeginTransactionAsync(ct);
+        await Require(db, tx, ctx, ["administrator"], null, ct);
+        string code;
+        string name;
+        await using (var supplier = db.Sql(tx,
+            "SELECT code,name FROM trade_suppliers WHERE id=$1", supplierId))
+        await using (var row = await supplier.ExecuteReaderAsync(ct))
+        {
+            if (!await row.ReadAsync(ct)) throw new PosError(404, "supplier_not_found");
+            code = row.GetString(0);
+            name = row.GetString(1);
+        }
+        var payload = $"kassa://supplier/connect?code={code}";
+        using var generator = new QRCodeGenerator();
+        using var data = generator.CreateQrCode(payload, QRCodeGenerator.ECCLevel.Q);
+        var qr = new SvgQRCode(data);
+        return new { supplierCode = code, supplierName = name, payload, svg = qr.GetGraphic(8) };
+    }
+
     public async Task StoreLocation(HttpContext ctx, Guid org, Guid store, OpsStoreLocation input, CancellationToken ct)
     {
         if (input.Latitude is < -90 or > 90 || input.Longitude is < -180 or > 180 ||

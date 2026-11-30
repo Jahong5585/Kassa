@@ -108,6 +108,9 @@ dialog::backdrop{background:#14213a80}
 .ops-form label{display:grid;gap:6px}
 .ops-form input,.ops-form textarea{width:100%;padding:10px;border:1px solid var(--line);border-radius:8px;min-height:42px}
 .ops-form code{overflow-wrap:anywhere}
+.supplier-qr{text-align:center}
+.supplier-qr img{width:min(280px,80vw);height:auto;margin:0 auto;padding:12px;background:#fff;border:1px solid var(--line);border-radius:14px}
+.supplier-qr .supplier-code{display:block;font-size:2rem;letter-spacing:.3em;font-weight:700;margin:.25rem 0 1rem}
 .ops-stage td{max-width:300px}
 .wide-dialog{width:min(760px,calc(100vw - 22px))}
 .coordinate-fields{display:grid;grid-template-columns:1fr 1fr;gap:12px}

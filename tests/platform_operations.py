@@ -346,8 +346,15 @@ OUT.append("Existing Keycloak provisioner issues temporary password with UPDATE_
 supplier_account=call("/v1/platform/supplier-accounts",{"organizationName":"Provisioned fixture supplier","username":"fixture.supplier",
  "firstName":"Fixture","lastName":"Supplier","email":None,"phone":"+998901234567","reason":"Fixture creation"})
 assert supplier_account["requiredActions"]==["UPDATE_PASSWORD"]
+assert len(supplier_account["supplierCode"])==5 and supplier_account["supplierCode"].isdigit()
 listed_supplier=next(x for x in call(OPS+"/suppliers") if x["id"]==supplier_account["supplierId"])
 assert listed_supplier["phone"]=="+998901234567" and listed_supplier["username"]=="fixture.supplier"
+assert listed_supplier["supplier_code"]==supplier_account["supplierCode"]
+supplier_qr=call(OPS+f"/suppliers/{supplier_account['supplierId']}/qr")
+assert supplier_qr["supplierCode"]==supplier_account["supplierCode"]
+assert supplier_qr["payload"].endswith("code="+supplier_account["supplierCode"])
+assert supplier_qr["svg"].lstrip().startswith("<svg")
+OUT.append("Supplier five digit code is returned on creation, listed and rendered as a QR code")
 OUT.append("Supplier phone and login are stored and displayed without exposing credentials")
 changed=call(OPS+f"/suppliers/{supplier_account['supplierId']}/credentials",
  {"username":"fixture.supplier.changed","resetPassword":True,"expectedVersion":1,"reason":"Verified account recovery"})

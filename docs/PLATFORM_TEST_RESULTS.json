@@ -48,6 +48,7 @@
     "Owner replacement preserves that identity's access to another store",
     "Owner recovery requires a verified single-use request and removes previous store access",
     "Existing Keycloak provisioner issues temporary password with UPDATE_PASSWORD only, secret excluded from audit",
+    "Supplier five digit code is returned on creation, listed and rendered as a QR code",
     "Supplier phone and login are stored and displayed without exposing credentials",
     "Platform administrator can change supplier login and issue a one-time temporary password",
     "Supplier provisioning reuses Keycloak and invitation is account-bound, single-use and excluded from audit",
@@ -63,7 +64,7 @@
     "Backup job reports through a narrow database role without developer tokens or store read privileges",
     "OpenAPI captured from running stand"
   ],
-  "count": 62,
+  "count": 63,
   "postgresql": "17.11 (Debian 17.11-1.pgdg13+2)",
   "identity": "Keycloak Admin API fixture, no production identity requests"
 }
