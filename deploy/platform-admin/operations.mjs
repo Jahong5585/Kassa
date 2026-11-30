@@ -44,9 +44,19 @@ export async function mountOperations(api, signOut) {
   const stage=node("section","","ops-stage");stage.hidden=true;main.append(stage);
   const navigation=document.querySelector("nav");const added=[];
   let roles=[],current="stores",timer,closed=false;
+  const readCache=new Map(),readCacheTtlMs=20000;
   const allowed=role=>roles.includes(role);
-  const get=async(path,method,body)=>{
-    try{return await api.operations(path,method,body);}
+  const get=async(path,method="GET",body)=>{
+    const cacheable=method==="GET"&&!body&&!path.includes("/qr")&&
+      !["/status","/incidents","/installations","/releases","/backups","/audit"].some(prefix=>path.startsWith(prefix));
+    const cached=cacheable?readCache.get(path):null;
+    if(cached&&cached.expiresAt>Date.now())return cached.value;
+    try{
+      const value=await api.operations(path,method,body);
+      if(cacheable)readCache.set(path,{value,expiresAt:Date.now()+readCacheTtlMs});
+      else if(method!=="GET")readCache.clear();
+      return value;
+    }
     catch(error){
       if(error.status===401)signOut("Сеанс истёк. Войдите снова.");
       throw error;
@@ -314,7 +324,7 @@ export async function mountOperations(api, signOut) {
       }
       if(section==="support"){
         view("Поддержка и команда","Состав команды, временный доступ и восстановление разделены по назначению.");
-        const stores=await get("/stores"),team=allowed("administrator")?await get("/team"):[];
+        const [stores,team]=await Promise.all([get("/stores"),allowed("administrator")?get("/team"):Promise.resolve([])]);
         const storeOptions=stores.map(item=>({value:JSON.stringify({organizationId:item.organization_id,storeId:item.store_id}),label:item.organization_name+" · "+item.store_name}));
         const supportMembers=team.filter(item=>item.role==="support").map(item=>({value:JSON.stringify({issuer:item.issuer,subject:item.subject}),label:item.display_name+(item.username?" · "+item.username:"")}));
         if(allowed("administrator")){
@@ -367,9 +377,10 @@ export async function mountOperations(api, signOut) {
         view("Выпуски Desktop и Android","Выберите EXE или APK — имя файла и SHA-256 будут определены автоматически.");
         stage.append(button("Загрузить новый выпуск",()=>releaseForm()));
         stage.append(node("h2","Установленные версии"));
-        table(await get("/installations"),{name:"Касса",platform:"Платформа",client_version:"Версия",update_error:"Ошибка обновления",freshness:"Данные"});
+        const [installations,releases]=await Promise.all([get("/installations"),get("/releases")]);
+        table(installations,{name:"Касса",platform:"Платформа",client_version:"Версия",update_error:"Ошибка обновления",freshness:"Данные"});
         stage.append(node("h2","Карточки выпусков"));
-        table(await get("/releases"),{version:"Версия",platform:"Платформа",channel:"Распространение",signature_status:"Проверка",file_size:"Размер, байт"},(release,cell)=>{
+        table(releases,{version:"Версия",platform:"Платформа",channel:"Распространение",signature_status:"Проверка",file_size:"Размер, байт"},(release,cell)=>{
           cell.append(button("Карточка",async()=>{view(release.platform+" "+release.version);stage.append(details(release,{file_name:"Файл",signature_status:"Проверка",file_size:"Размер, байт",changes:"Изменения",api_min:"API от",api_max:"API до",channel:"Канал"}));
             if(release.channel==="draft"){
               const file=node("input");file.type="file";file.accept=release.platform==="Desktop"?".exe":".apk";
@@ -392,7 +403,7 @@ export async function mountOperations(api, signOut) {
       }
       if(section==="audit"){
         view("Журнал действий","Имена и действия показаны понятным языком. UUID доступны только в технических данных.");
-        const stores=await get("/stores"),team=allowed("administrator")?await get("/team"):[];
+        const [stores,team]=await Promise.all([get("/stores"),allowed("administrator")?get("/team"):Promise.resolve([])]);
         const filter=node("div","","ops-toolbar"),inputs=[];
         const makeSelect=(name,label,options)=>{const select=node("select");select.name=name;const empty=node("option",label);empty.value="";select.append(empty);
           for(const option of options){const item=node("option",option.label);item.value=option.value;select.append(item);}filter.append(select);inputs.push(select);};

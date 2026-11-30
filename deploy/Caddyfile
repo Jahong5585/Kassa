@@ -14,8 +14,11 @@
     handle_path /platform-admin/* {
         root * /srv/platform-admin
         try_files {path} /index.html
+        @panelAssets path *.mjs *.css
+        header @panelAssets Cache-Control "public, max-age=300, must-revalidate"
+        @panelDocument not path *.mjs *.css
+        header @panelDocument Cache-Control "no-cache, no-store, must-revalidate"
         header {
-            Cache-Control "no-cache, no-store, must-revalidate"
             X-Content-Type-Options nosniff
             X-Frame-Options DENY
             Referrer-Policy no-referrer
